@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Folio — Quick File Manager</title>
+  <meta name="description" content="Fast, offline-first file manager with built-in quick previews, smart search, folders, tags, and drag-and-drop arrangement. Works on phone and computer and installs as an app." />
+  <meta name="theme-color" content="#2F6FED" id="meta-theme-color" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Folio" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <!-- Sidebar / Mobile Drawer -->
+    <div class="drawer-backdrop" id="drawer-backdrop"></div>
+    <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
+      <div class="sidebar-head">
+        <button class="brand" id="brand-home" title="Go to All Files">
+          <img src="./icons/icon.svg" alt="" class="brand-icon" />
+          <div class="brand-text">
+            <span class="brand-name">Folio</span>
+            <span class="brand-sub" id="workspace-badge">Local Workspace</span>
+          </div>
+        </button>
+        <button class="icon-btn show-mobile" id="close-drawer-btn" aria-label="Close menu"></button>
+      </div>
+
+      <div class="sidebar-cta-wrap">
+        <button class="btn primary full" id="btn-sidebar-new">
+          <span class="btn-ico" data-ico="plus"></span>
+          <span>Add / Upload</span>
+        </button>
+      </div>
+
+      <nav class="sidebar-scroll" id="sidebar-nav">
+        <section class="nav-section">
+          <div class="nav-label">Library</div>
+          <ul class="nav-list" id="nav-views"></ul>
+        </section>
+
+        <section class="nav-section">
+          <div class="nav-label-row">
+            <span class="nav-label">Folders</span>
+            <button class="mini-icon-btn" id="btn-new-folder-side" title="New folder"></button>
+          </div>
+          <ul class="nav-list" id="nav-folders"></ul>
+        </section>
+
+        <section class="nav-section">
+          <div class="nav-label">Types</div>
+          <div class="type-grid" id="nav-types"></div>
+        </section>
+
+        <section class="nav-section" id="nav-tags-section">
+          <div class="nav-label">Tags &amp; Labels</div>
+          <div class="color-dot-row" id="nav-colors"></div>
+          <div class="tag-cloud" id="nav-tags"></div>
+        </section>
+
+        <section class="nav-section">
+          <div class="nav-label">Tools</div>
+          <ul class="nav-list" id="nav-tools"></ul>
+        </section>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="storage-card">
+          <div class="storage-top">
+            <span id="storage-label">Storage</span>
+            <span id="storage-val">0 B</span>
+          </div>
+          <div class="storage-bar"><div class="storage-fill" id="storage-fill"></div></div>
+        </div>
+        <button class="install-banner" id="btn-install-app">
+          <span class="install-ico" data-ico="smartphone"></span>
+          <span class="install-copy">
+            <strong>Install as App</strong>
+            <small>Works offline on phone &amp; PC</small>
+          </span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Content Column -->
+    <div class="main-col">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn show-mobile" id="btn-open-drawer" aria-label="Open menu"></button>
+          <div class="breadcrumbs" id="breadcrumbs" aria-label="Current location"></div>
+        </div>
+
+        <div class="search-wrap" id="search-wrap">
+          <span class="search-ico" id="search-ico"></span>
+          <input
+            type="search"
+            id="search-input"
+            placeholder="Search files, tags, or text inside docs…"
+            autocomplete="off"
+            aria-label="Search files"
+          />
+          <button class="search-clear hidden" id="search-clear" aria-label="Clear search"></button>
+          <kbd class="search-kbd hide-mobile">/</kbd>
+        </div>
+
+        <div class="topbar-right">
+          <button class="icon-btn hide-mobile" id="btn-cmd-palette" title="Command Palette (Ctrl+K)"></button>
+          <button class="icon-btn" id="btn-theme-toggle" title="Switch light / dark theme"></button>
+          <button class="btn primary sm hide-mobile" id="btn-top-upload">
+            <span class="btn-ico" data-ico="upload"></span>
+            <span>Upload</span>
+          </button>
+          <button class="icon-btn show-mobile" id="btn-mobile-add" aria-label="Add files"></button>
+        </div>
+      </header>
+
+      <!-- Active Local Mount Banner (only when local folder mounted) -->
+      <div class="local-banner hidden" id="local-banner">
+        <div class="local-banner-info">
+          <span id="local-banner-ico"></span>
+          <span id="local-banner-text">Mounted local folder</span>
+        </div>
+        <div class="local-banner-actions">
+          <button class="btn ghost sm" id="btn-import-local">Copy all to workspace</button>
+          <button class="btn ghost sm" id="btn-unmount-local">Disconnect</button>
+        </div>
+      </div>
+
+      <!-- Control / Filter Strip -->
+      <div class="control-strip">
+        <div class="filter-pills" id="filter-pills"></div>
+        <div class="control-actions">
+          <span class="item-count" id="item-count">0 items</span>
+          <label class="select-wrap" title="Sort & arrange">
+            <span id="sort-ico"></span>
+            <select id="sort-select" aria-label="Sort files">
+              <option value="manual">Manual order</option>
+              <option value="updated-desc">Newest first</option>
+              <option value="updated-asc">Oldest first</option>
+              <option value="name-asc">Name (A → Z)</option>
+              <option value="name-desc">Name (Z → A)</option>
+              <option value="size-desc">Largest first</option>
+              <option value="size-asc">Smallest first</option>
+              <option value="type-asc">File type</option>
+            </select>
+          </label>
+          <div class="segmented" role="group" aria-label="View layout">
+            <button class="seg-btn" data-view-mode="grid" id="btn-view-grid" title="Grid view"></button>
+            <button class="seg-btn" data-view-mode="list" id="btn-view-list" title="List view"></button>
+          </div>
+          <button class="icon-btn sm" id="btn-select-mode" title="Select multiple files"></button>
+        </div>
+      </div>
+
+      <!-- Main Workspace Canvas -->
+      <main class="canvas" id="canvas" tabindex="-1">
+        <div id="content-area" class="content-area"></div>
+      </main>
+
+      <!-- Floating Bulk Action Bar -->
+      <div class="bulk-bar hidden" id="bulk-bar" role="toolbar" aria-label="Bulk actions">
+        <div class="bulk-count"><strong id="bulk-count-num">0</strong> selected</div>
+        <div class="bulk-btns" id="bulk-btns"></div>
+      </div>
+
+      <!-- Mobile Bottom Navigation -->
+      <nav class="bottom-nav show-mobile" id="bottom-nav" aria-label="Quick navigation"></nav>
+    </div>
+  </div>
+
+  <!-- Full-Window Drag-and-Drop Upload Overlay -->
+  <div class="drop-overlay hidden" id="drop-overlay">
+    <div class="drop-card">
+      <div class="drop-ico" id="drop-ico"></div>
+      <h2>Drop files to add to Folio</h2>
+      <p id="drop-target-label">They will be saved locally and ready to preview immediately.</p>
+    </div>
+  </div>
+
+  <!-- Built-in Quick Look Preview Modal -->
+  <div class="pv-overlay" id="pv-overlay" aria-hidden="true"></div>
+
+  <!-- Generic In-Page Modal / Bottom Sheet Host -->
+  <div class="modal-root" id="modal-root" aria-hidden="true"></div>
+
+  <!-- Command Palette Host -->
+  <div class="cmd-root" id="cmd-root" aria-hidden="true"></div>
+
+  <!-- Toast / Undo Notification Stack -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <!-- Hidden File Inputs -->
+  <input type="file" id="input-files" multiple hidden />
+  <input type="file" id="input-folder" webkitdirectory directory multiple hidden />
+  <input type="file" id="input-backup" accept=".json,application/json" hidden />
+
+  <script>
+    // Over http(s): native ES modules (full PWA + service worker).
+    // Opened from disk (file://) or a sandboxed preview: bundled classic script fallback,
+    // because browsers block ES module imports on non-web origins.
+    (function () {
+      var s = document.createElement('script');
+      if (location.protocol === 'http:' || location.protocol === 'https:') {
+        s.type = 'module';
+        s.src = './js/app.js';
+      } else {
+        s.src = './js/folio.bundle.js';
+      }
+      document.body.appendChild(s);
+    })();
+  </script>
+</body>
+</html>

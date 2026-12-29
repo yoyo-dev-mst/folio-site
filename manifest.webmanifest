@@ -1,0 +1,75 @@
+{
+  "id": "./?source=pwa",
+  "name": "Folio — Quick File Manager",
+  "short_name": "Folio",
+  "description": "Fast, offline-first file manager with instant previews, smart search, folders, tags, and drag-and-drop arrangement for phone and desktop.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0F172A",
+  "theme_color": "#2F6FED",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Search Files",
+      "short_name": "Search",
+      "description": "Jump straight to instant search",
+      "url": "./?action=search",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Upload Files",
+      "short_name": "Upload",
+      "description": "Import files into Folio",
+      "url": "./?action=upload",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Starred Files",
+      "short_name": "Starred",
+      "description": "Open your starred files",
+      "url": "./?view=starred",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
+    }
+  ],
+  "file_handlers": [
+    {
+      "action": "./",
+      "accept": {
+        "image/*": [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"],
+        "application/pdf": [".pdf"],
+        "text/*": [".txt", ".md", ".csv", ".html", ".css", ".js", ".json"],
+        "audio/*": [".mp3", ".wav", ".ogg", ".m4a"],
+        "video/*": [".mp4", ".webm", ".mov"]
+      }
+    }
+  ]
+}
