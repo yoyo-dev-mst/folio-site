@@ -209,23 +209,52 @@ export async function deleteFilePermanently(id) {
   });
 }
 
-export async function clearAllWorkspace() {
-  const db = await openDB();
-  if (!db) {
-    mem.folders.clear();
-    mem.files.clear();
-    mem.blobs.clear();
-    scheduleFallbackSync();
-    return;
-  }
-  const tx = db.transaction(['folders', 'files', 'blobs'], 'readwrite');
-  tx.objectStore('folders').clear();
-  tx.objectStore('files').clear();
-  tx.objectStore('blobs').clear();
-  await new Promise((resolve, reject) => {
-    tx.oncomplete = resolve;
-    tx.onerror = () => reject(tx.error);
-  });
+// One-time cleanup for workspaces created by older versions that seeded
+// demo files/folders flagged with isSample. Safe to call on every startup.
+export async function purgeLegacySamples() {
+  try {
+    const db = await openDB();
+    const files = db ? await getAllFiles() : Array.from(mem.files.values());
+    const folders = db ? await getAllFolders() : Array.from(mem.folders.values());
+    const sampleFileIds = files.filter((f) => f && f.isSample).map((f) => f.id);
+    const sampleFolderIds = folders.filter((d) => d && d.isSample).map((d) => d.id);
+    if (!sampleFileIds.length && !sampleFolderIds.length) return;
+    const sampleFolderSet = new Set(sampleFolderIds);
+    const survivingParent = (folderId) => {
+      let cur = folders.find((d) => d.id === folderId);
+      let guard = 0;
+      while (cur && guard++ < 20 && sampleFolderSet.has(cur.id)) {
+        cur = cur.parentId ? folders.find((d) => d.id === cur.parentId) : null;
+      }
+      return cur && !sampleFolderSet.has(cur.id) ? cur.id : null;
+    };
+    const reparentedFiles = files
+      .filter((f) => f && !f.isSample && sampleFolderSet.has(f.folderId))
+      .map((f) => ({ ...f, folderId: survivingParent(f.folderId) }));
+    const reparentedFolders = folders
+      .filter((d) => d && !d.isSample && sampleFolderSet.has(d.parentId))
+      .map((d) => ({ ...d, parentId: survivingParent(d.parentId) }));
+    if (!db) {
+      for (const id of sampleFileIds) { mem.files.delete(id); mem.blobs.delete(id); }
+      for (const id of sampleFolderIds) mem.folders.delete(id);
+      reparentedFiles.forEach((f) => mem.files.set(f.id, f));
+      reparentedFolders.forEach((d) => mem.folders.set(d.id, d));
+      scheduleFallbackSync();
+      return;
+    }
+    const tx = db.transaction(['folders', 'files', 'blobs'], 'readwrite');
+    for (const id of sampleFileIds) {
+      tx.objectStore('files').delete(id);
+      tx.objectStore('blobs').delete(id);
+    }
+    for (const id of sampleFolderIds) tx.objectStore('folders').delete(id);
+    reparentedFiles.forEach((f) => tx.objectStore('files').put(f));
+    reparentedFolders.forEach((d) => tx.objectStore('folders').put(d));
+    await new Promise((resolve, reject) => {
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch { /* never block startup because of legacy cleanup */ }
 }
 
 export async function getStorageEstimate() {

@@ -41,7 +41,7 @@ function highlightCode(text, ext) {
 export class PreviewController {
   constructor(rootEl, callbacks) {
     this.root = rootEl;
-    this.cb = callbacks; // { getBlob, onSaveText, onToggleStar, onRename, onMove, onDelete, onEditTags, getFolderPath, onNavigate, toast }
+    this.cb = callbacks; // { getBlob, onSaveText, onToggleStar, onRename, onDelete, onEditTags, getFolderPath, onNavigate, onSizeResolved, toast }
     this.items = [];
     this.index = -1;
     this.currentUrl = null;
@@ -52,6 +52,8 @@ export class PreviewController {
     this.textMode = 'rendered'; // rendered | raw | edit | table | pretty
     this.showInfo = false;
     this.isDirty = false;
+    this.saving = false;
+    this.renderToken = 0;
     this.touchStartX = 0;
     this.touchStartY = 0;
     this.isOpen = false;
@@ -67,25 +69,22 @@ export class PreviewController {
     this.renderCurrent();
   }
 
-  close() {
+  async close({ skipSave = false } = {}) {
     if (!this.isOpen) return;
-    // Never lose unsaved edits: keep the draft in sync and auto-save on close.
-    this.captureDraft();
-    const file = this.items[this.index];
-    const wasDirty = this.isDirty;
-    const text = this.currentText;
-    this.isDirty = false;
-    this.isOpen = false;
-    if (wasDirty && file) {
-      Promise.resolve()
-        .then(() => this.cb.onSaveText?.(file, text))
-        .then(() => this.cb.toast?.(`Saved ${file.name}`))
-        .catch(() => {});
+    // Never lose unsaved edits: save first and stay open if saving fails.
+    if (!skipSave) {
+      const saved = await this.persistDraft();
+      if (!saved) return;
     }
+    this.isOpen = false;
+    this.isDirty = false;
+    this.renderToken++;
     if (this.currentUrl) {
       URL.revokeObjectURL(this.currentUrl);
       this.currentUrl = null;
     }
+    this.currentBlob = null;
+    this.currentText = '';
     this.root.classList.remove('open');
     document.body.classList.remove('modal-open');
     this.root.innerHTML = '';
@@ -101,22 +100,42 @@ export class PreviewController {
     }
   }
 
-  // Save the draft if there are unsaved changes. Returns false when saving failed.
-  async flushDraft() {
+  // Shared save path for close(), prev()/next() and the Save button.
+  // Returns false when saving failed; isDirty is only cleared after success.
+  async persistDraft({ force = false } = {}) {
     this.captureDraft();
-    if (!this.isDirty) return true;
     const file = this.items[this.index];
+    if (!file) return true;
+    if (!this.isDirty && !(force && this.textMode === 'edit')) return true;
+    if (this.saving) return false;
     const text = this.currentText;
+    const fileId = file.id;
+    this.saving = true;
     try {
       await this.cb.onSaveText?.(file, text);
     } catch (err) {
       this.cb.toast?.(`Could not save: ${err?.message || 'unknown error'}`);
       return false;
+    } finally {
+      this.saving = false;
     }
-    this.isDirty = false;
-    this.currentBlob = new Blob([text], { type: file?.mime || 'text/plain' });
-    this.cb.toast?.(`Saved ${file?.name || ''}`);
+    // If the user kept typing while saving, keep the dirty flag set.
+    this.captureDraft();
+    if (this.currentText === text) this.isDirty = false;
+    if (this.isOpen && this.items[this.index]?.id === fileId) {
+      this.currentBlob = new Blob([text], { type: file.mime || 'text/plain' });
+      this.syncSubtitle(file);
+      if (this.showInfo) this.updateInspector(file);
+    }
+    this.cb.toast?.(`Saved ${file.name}`);
     return true;
+  }
+
+  // Save the draft if there are unsaved changes. Returns false when saving failed.
+  async flushDraft() {
+    this.captureDraft();
+    if (!this.isDirty) return true;
+    return this.persistDraft();
   }
 
   async prev() {
@@ -157,16 +176,19 @@ export class PreviewController {
 
   async renderCurrent() {
     const file = this.items[this.index];
-    if (!file) return this.close();
+    if (!file) return this.close({ skipSave: true });
 
+    const token = ++this.renderToken;
     if (this.currentUrl) {
       URL.revokeObjectURL(this.currentUrl);
       this.currentUrl = null;
     }
-
+    // Never let state from the previously previewed file leak into this one.
+    this.currentBlob = null;
+    this.currentText = '';
+    this.isDirty = false;
     this.zoom = 1;
     this.rotation = 0;
-    this.isDirty = false;
     const cat = getCategory(file.mime, file.name);
     const ext = getExt(file.name);
     const editable = isTextEditable(file.mime, file.name);
@@ -213,30 +235,45 @@ export class PreviewController {
     this.bindShellEvents(file);
     this.updateInspector(file);
 
+    const isStale = () => !this.isOpen || token !== this.renderToken || this.items[this.index]?.id !== file.id;
     try {
       const blob = await this.cb.getBlob(file);
-      if (!this.isOpen || this.items[this.index]?.id !== file.id) return;
+      if (isStale()) return;
       if (!blob) {
         this.showFallback(file, 'File content could not be loaded.');
         return;
       }
       this.currentBlob = blob;
+      if (file.size !== blob.size) {
+        file.size = blob.size;
+        this.cb.onSizeResolved?.(file, blob.size);
+      }
+      this.syncSubtitle(file);
+      if (this.showInfo) this.updateInspector(file);
       this.currentUrl = URL.createObjectURL(blob);
 
       if (cat === 'image') this.renderImage(file, ext);
       else if (cat === 'pdf') this.renderPdf(file);
-      else if (cat === 'video') this.renderVideo(file);
+      else if (cat === 'video') this.renderVideo();
       else if (cat === 'audio') this.renderAudio(file);
       else if (editable && blob.size <= 3 * 1024 * 1024) {
         this.currentText = await blob.text();
-        if (!this.isOpen || this.items[this.index]?.id !== file.id) return;
+        if (isStale()) return;
         this.renderText(file, ext);
       } else {
         this.showFallback(file, blob.size > 3 * 1024 * 1024 ? 'File is too large for inline text preview.' : 'No inline preview available for this file type.');
       }
     } catch (err) {
+      if (isStale()) return;
       this.showFallback(file, err?.message || 'Unable to preview this file.');
     }
+  }
+
+  syncSubtitle(file) {
+    const sub = this.root.querySelector('.pv-sub');
+    if (!sub) return;
+    const ext = getExt(file.name);
+    sub.innerHTML = `${formatBytes(file.size)} · ${escapeHtml(file.mime || ext.toUpperCase() || 'File')} · ${this.index + 1} / ${this.items.length}`;
   }
 
   bindShellEvents(file) {
@@ -253,13 +290,14 @@ export class PreviewController {
         else if (act === 'delete') {
           this.isDirty = false; // don't auto-save edits onto a file being deleted
           this.cb.onDelete?.(file);
-          this.close();
+          this.close({ skipSave: true });
         } else if (act === 'download') {
-          if (this.currentBlob) downloadBlob(this.currentBlob, file.name);
+          if (this.currentBlob && this.items[this.index]?.id === file.id) downloadBlob(this.currentBlob, file.name);
         } else if (act === 'info') {
           this.showInfo = !this.showInfo;
           el.classList.toggle('is-active', this.showInfo);
           this.root.querySelector('#pv-inspector')?.classList.toggle('open', this.showInfo);
+          if (this.showInfo) this.updateInspector(file);
         }
       });
     });
@@ -350,15 +388,7 @@ export class PreviewController {
     toolbar.querySelector('[data-t="dl"]').onclick = () => downloadBlob(this.currentBlob, file.name);
   }
 
-  renderVideo(file) {
-    const stage = this.root.querySelector('#pv-stage');
-    const toolbar = this.root.querySelector('#pv-toolbar');
-    stage.innerHTML = `
-      <div class="pv-media-wrap">
-        <video id="pv-video" controls playsinline src="${this.currentUrl}"></video>
-      </div>
-    `;
-    const vid = stage.querySelector('#pv-video');
+  bindSpeedControls(mediaEl, toolbar) {
     toolbar.className = 'pv-toolbar has-controls';
     toolbar.innerHTML = `
       <span class="pv-hint">Speed</span>
@@ -366,11 +396,22 @@ export class PreviewController {
     `;
     toolbar.querySelectorAll('[data-rate]').forEach((btn) => {
       btn.onclick = () => {
-        vid.playbackRate = Number(btn.dataset.rate);
+        mediaEl.playbackRate = Number(btn.dataset.rate);
         toolbar.querySelectorAll('[data-rate]').forEach((b) => b.classList.remove('is-active'));
         btn.classList.add('is-active');
       };
     });
+  }
+
+  renderVideo() {
+    const stage = this.root.querySelector('#pv-stage');
+    const toolbar = this.root.querySelector('#pv-toolbar');
+    stage.innerHTML = `
+      <div class="pv-media-wrap">
+        <video id="pv-video" controls playsinline src="${this.currentUrl}"></video>
+      </div>
+    `;
+    this.bindSpeedControls(stage.querySelector('#pv-video'), toolbar);
   }
 
   renderAudio(file) {
@@ -384,19 +425,7 @@ export class PreviewController {
         <audio id="pv-audio" controls src="${this.currentUrl}"></audio>
       </div>
     `;
-    const aud = stage.querySelector('#pv-audio');
-    toolbar.className = 'pv-toolbar has-controls';
-    toolbar.innerHTML = `
-      <span class="pv-hint">Speed</span>
-      ${[0.75, 1, 1.25, 1.5, 2].map((r) => `<button class="pill-btn ${r === 1 ? 'is-active' : ''}" data-rate="${r}">${r}×</button>`).join('')}
-    `;
-    toolbar.querySelectorAll('[data-rate]').forEach((btn) => {
-      btn.onclick = () => {
-        aud.playbackRate = Number(btn.dataset.rate);
-        toolbar.querySelectorAll('[data-rate]').forEach((b) => b.classList.remove('is-active'));
-        btn.classList.add('is-active');
-      };
-    });
+    this.bindSpeedControls(stage.querySelector('#pv-audio'), toolbar);
   }
 
   renderText(file, ext) {
@@ -502,22 +531,8 @@ export class PreviewController {
     if (saveBtn) saveBtn.onclick = () => doSave();
 
     const doSave = async () => {
-      if (this.saving) return;
-      this.captureDraft();
-      if (this.textMode !== 'edit' && !this.isDirty) return;
-      this.saving = true;
-      try {
-        await this.cb.onSaveText?.(file, this.currentText);
-      } catch (err) {
-        this.cb.toast?.(`Could not save: ${err?.message || 'unknown error'}`);
-        return;
-      } finally {
-        this.saving = false;
-      }
-      this.isDirty = false;
-      this.currentBlob = new Blob([this.currentText], { type: file.mime || 'text/plain' });
-      this.cb.toast?.(`Saved ${file.name}`);
-      if (!this.isOpen) return;
+      const saved = await this.persistDraft({ force: true });
+      if (!saved || !this.isOpen) return;
       this.textMode = isMd ? 'rendered' : (isCsv ? 'table' : (isJson ? 'pretty' : 'raw'));
       this.renderText(file, ext);
     };
@@ -556,7 +571,7 @@ export class PreviewController {
       <div class="insp-group">
         <div class="insp-row"><span>Name</span><strong>${escapeHtml(file.name)}</strong></div>
         <div class="insp-row"><span>Location</span><strong>${escapeHtml(folderPath)}</strong></div>
-        <div class="insp-row"><span>Size</span><strong>${formatBytes(file.size)}</strong></div>
+        <div class="insp-row"><span>Size</span><strong>${formatBytes(this.currentBlob?.size ?? file.size)}</strong></div>
         <div class="insp-row"><span>Type</span><strong>${escapeHtml(file.mime || 'Unknown')}</strong></div>
         <div class="insp-row"><span>Modified</span><strong>${formatFullDate(file.updatedAt)}</strong></div>
         <div class="insp-row"><span>Created</span><strong>${formatFullDate(file.createdAt)}</strong></div>
@@ -586,9 +601,14 @@ export class PreviewController {
     panel.querySelector('[data-insp-hash]').onclick = async () => {
       const box = panel.querySelector('#insp-hash');
       box.textContent = 'Computing…';
-      if (!this.currentBlob) { box.textContent = 'File content unavailable'; return; }
       try {
-        const hex = await sha256Hex(this.currentBlob);
+        const blob = this.currentBlob || await this.cb.getBlob?.(file);
+        if (!blob || this.items[this.index]?.id !== file.id) {
+          box.textContent = 'File content unavailable';
+          return;
+        }
+        const hex = await sha256Hex(blob);
+        if (this.items[this.index]?.id !== file.id) return;
         box.innerHTML = `<code class="hash-code">${escapeHtml(hex)}</code>`;
       } catch {
         box.textContent = 'Could not compute checksum';

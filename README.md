@@ -8,7 +8,26 @@ A fast, offline-first file manager that runs on both **phones** and **computers*
 - **Quick Organization & Arrangement**: Nested folders, drag-and-drop onto folders, drag-and-drop **manual card ordering**, color labels, tags, starred favorites, bulk multi-select, Undo toast, and Trash with restore.
 - **100% Local & Offline-First**: Files are stored privately in your browser's `IndexedDB`. Export selected or all files as a real `.zip` archive, or export/import a full JSON workspace backup.
 - **Optional Local Folder Access**: On supported desktop browsers (Chrome / Edge), mount a real local folder directly via the File System Access API.
+- **Clean Workspace**: Starts completely empty — no demo or placeholder files are created. Any sample files from older versions are removed automatically.
+- **Folio Pro (Paid Features)**: Batch rename, workspace insights (storage breakdown and largest files), and premium accent themes. Upgrade entry points are built in and ready to connect to your payment provider.
 - **Zero-Build Static App**: Host directly on GitHub Pages, Netlify, Cloudflare Pages, Vercel, or any static server.
+
+## Folio Pro & Billing Setup
+`js/billing-config.js` is intentionally empty for now. When you are ready to connect your bank / payment provider (Stripe Payment Links, Lemon Squeezy, Paddle, etc.):
+
+1. Add your hosted checkout link and optional product ID to `js/billing-config.js`:
+   ```js
+   export const CHECKOUT_URL = 'https://buy.stripe.com/your-payment-link';
+   export const PRO_PRODUCT_ID = 'folio_pro'; // optional
+   ```
+2. After a successful payment, activate the license from your billing success page (or backend):
+   ```js
+   window.FolioPro.activate({ plan: 'lifetime', licenseId: '...' });
+   ```
+   `window.FolioPro.deactivate()` removes the local entitlement, and `window.FolioPro.open()` opens the Pro dialog.
+3. Rebuild the bundle and `folio.html` after editing `js/` or `css/` (see below).
+
+The paywall and UI are fully functional in the browser; production license validation should be handled by your billing backend.
 
 ## Run Locally
 **Option A — zero setup (works from disk):** open `folio.html` in any browser. It is a single self-contained file (CSS + JS inlined), so it also works inside sandboxed previews where servers and ES modules are unavailable. Opening `index.html` directly from disk works too: it automatically falls back to the bundled `js/folio.bundle.js`.

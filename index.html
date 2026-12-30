@@ -17,6 +17,7 @@
   <link rel="stylesheet" href="./css/styles.css" />
 </head>
 <body>
+  <a class="skip-link" href="#canvas">Skip to files</a>
   <div class="app-shell" id="app-shell">
     <!-- Sidebar / Mobile Drawer -->
     <div class="drawer-backdrop" id="drawer-backdrop"></div>
@@ -71,6 +72,14 @@
       </nav>
 
       <div class="sidebar-foot">
+        <button class="pro-cta" id="btn-pro" type="button" aria-label="Folio Pro">
+          <span class="pro-cta-ico" data-ico="sparkles"></span>
+          <span class="pro-cta-copy">
+            <strong id="pro-cta-title">Upgrade to Pro</strong>
+            <small id="pro-cta-sub">Batch rename, insights &amp; themes</small>
+          </span>
+          <span class="pro-cta-badge" id="pro-cta-badge">PRO</span>
+        </button>
         <div class="storage-card">
           <div class="storage-top">
             <span id="storage-label">Storage</span>
@@ -206,14 +215,21 @@
     // Opened from disk (file://) or a sandboxed preview: bundled classic script fallback,
     // because browsers block ES module imports on non-web origins.
     (function () {
+      var http = location.protocol === 'http:' || location.protocol === 'https:';
       var s = document.createElement('script');
-      if (location.protocol === 'http:' || location.protocol === 'https:') {
+      if (http) {
         s.type = 'module';
         s.src = './js/app.js';
       } else {
         s.src = './js/folio.bundle.js';
       }
       document.body.appendChild(s);
+      // Register the service worker only on web origins where PWA install is supported.
+      if (http && 'serviceWorker' in navigator) {
+        window.addEventListener('load', function () {
+          navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(function () {});
+        });
+      }
     })();
   </script>
 </body>

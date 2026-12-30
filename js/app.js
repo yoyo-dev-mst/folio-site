@@ -8,10 +8,12 @@ import {
 import {
   getAllFolders, saveFolder, deleteFolderRecord,
   getAllFiles, saveFile, saveFilesBatch, getFileBlob, deleteFilePermanently,
-  getMeta, setMeta, getStorageEstimate,
-  blobToBase64, dataUrlToBlob, isMemoryFallback
+  getStorageEstimate, purgeLegacySamples, blobToBase64, dataUrlToBlob, isMemoryFallback
 } from './db.js';
-import { createSampleWorkspace } from './sample-data.js';
+import {
+  isPro, PRO_FEATURES, PRO_PLANS, ACCENT_PRESETS, isBillingConfigured,
+  startCheckout, getAccent, applyAccent, setProEntitlement
+} from './pro.js';
 import { PreviewController } from './preview.js';
 import {
   isLocalFolderSupported, pickLocalFolder, scanLocalFolder,
@@ -53,6 +55,12 @@ const state = {
 // Object URL cache for image thumbnails
 const thumbCache = new Map();
 let previewCtrl = null;
+
+function evictThumb(id) {
+  if (!thumbCache.has(id)) return;
+  URL.revokeObjectURL(thumbCache.get(id));
+  thumbCache.delete(id);
+}
 
 // DOM refs
 const $ = (sel) => document.querySelector(sel);
@@ -107,30 +115,26 @@ function activeFiles() {
   return state.localMount ? state.localMount.files : state.files;
 }
 
-function getFolderPath(folderId) {
-  if (!folderId) return state.localMount ? state.localMount.rootName : 'All Files';
+function getFolderChain(folderId) {
   const folders = activeFolders();
-  const parts = [];
+  const chain = [];
   let cur = folders.find((f) => f.id === folderId);
   let guard = 0;
   while (cur && guard++ < 20) {
-    parts.unshift(cur.name);
+    chain.unshift(cur);
     cur = cur.parentId ? folders.find((f) => f.id === cur.parentId) : null;
   }
-  return parts.join(' / ') || 'All Files';
+  return chain;
+}
+
+function getFolderPath(folderId) {
+  if (!folderId) return state.localMount ? state.localMount.rootName : 'All Files';
+  return getFolderChain(folderId).map((f) => f.name).join(' / ') || 'All Files';
 }
 
 // POSIX-style folder path used inside exported ZIP archives
 function getFolderZipPath(folderId) {
-  const folders = activeFolders();
-  const parts = [];
-  let cur = folders.find((f) => f.id === folderId);
-  let guard = 0;
-  while (cur && guard++ < 20) {
-    parts.unshift(cur.name.replace(/[\\/]/g, '-'));
-    cur = cur.parentId ? folders.find((f) => f.id === cur.parentId) : null;
-  }
-  return parts.join('/');
+  return getFolderChain(folderId).map((f) => f.name.replace(/[\\/]/g, '-')).join('/');
 }
 
 // Reset view-specific hiding so newly added items are immediately visible
@@ -176,11 +180,23 @@ function savePref(key, value) {
   try { localStorage.setItem(`folio_${key}`, value); } catch {}
 }
 
+function setLayout(layout) {
+  state.layout = layout === 'list' ? 'list' : 'grid';
+  savePref('layout', state.layout);
+  render();
+}
+
+function syncThemeColor() {
+  const metaTheme = $('#meta-theme-color');
+  if (!metaTheme) return;
+  const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+  metaTheme.setAttribute('content', state.theme === 'dark' ? '#0B1120' : (accent || '#2F6FED'));
+}
+
 function applyTheme(theme) {
   state.theme = theme === 'dark' ? 'dark' : 'light';
   document.documentElement.setAttribute('data-theme', state.theme);
-  const metaTheme = $('#meta-theme-color');
-  if (metaTheme) metaTheme.setAttribute('content', state.theme === 'dark' ? '#0B1120' : '#2F6FED');
+  syncThemeColor();
   els.btnThemeToggle.innerHTML = icon(state.theme === 'dark' ? 'sun' : 'moon', 18);
   try { localStorage.setItem('folio_theme', state.theme); } catch {}
 }
@@ -462,26 +478,25 @@ function renderSidebar() {
   });
 
   // Tools
-  const hasSamples = !state.localMount && state.files.some((f) => f.isSample);
   const tools = [
     { id: 'local', label: state.localMount ? 'Switch local folder' : 'Open local folder', ico: 'hardDrive' },
+    { id: 'insights', label: 'Workspace insights', ico: 'layers', pro: true },
     { id: 'zip', label: 'Export all as ZIP', ico: 'archive' },
     { id: 'backup', label: 'Backup workspace', ico: 'download' },
-    { id: 'restore', label: 'Import backup', ico: 'upload' },
-    ...(hasSamples ? [{ id: 'clear-samples', label: 'Remove sample files', ico: 'sparkles' }] : [])
+    { id: 'restore', label: 'Import backup', ico: 'upload' }
   ];
   els.navTools.innerHTML = tools.map((t) => `
-    <li><button class="nav-item" data-tool="${t.id}">${icon(t.ico, 16)}<span class="nav-title">${t.label}</span></button></li>
+    <li><button class="nav-item" data-tool="${t.id}">${icon(t.ico, 16)}<span class="nav-title">${t.label}</span>${t.pro ? `<span class="pro-pill">PRO</span>` : ''}</button></li>
   `).join('');
   els.navTools.querySelectorAll('[data-tool]').forEach((btn) => {
     btn.onclick = () => {
       closeDrawer();
       const id = btn.dataset.tool;
       if (id === 'local') mountLocalFolderAction();
+      else if (id === 'insights') requirePro('Workspace insights', openInsightsModal);
       else if (id === 'zip') exportZipAction(activeFiles().filter((f) => !f.trashed));
       else if (id === 'backup') exportBackupAction();
       else if (id === 'restore') els.inputBackup.click();
-      else if (id === 'clear-samples') removeSampleFilesAction();
     };
   });
 }
@@ -495,14 +510,7 @@ function renderBreadcrumbs() {
     els.breadcrumbs.innerHTML = `<button class="crumb-btn current">${escapeHtml(labels[state.view] || 'All Files')}</button>`;
     return;
   }
-  const folders = activeFolders();
-  const chain = [];
-  let cur = folders.find((f) => f.id === state.currentFolderId);
-  let guard = 0;
-  while (cur && guard++ < 20) {
-    chain.unshift(cur);
-    cur = cur.parentId ? folders.find((f) => f.id === cur.parentId) : null;
-  }
+  const chain = getFolderChain(state.currentFolderId);
   let html = `<button class="crumb-btn" data-crumb="__root__">${icon('home', 15)}<span>${state.localMount ? escapeHtml(state.localMount.rootName) : 'All Files'}</span></button>`;
   chain.forEach((f, idx) => {
     html += `<span class="crumb-sep">${icon('chevronRight', 14)}</span>`;
@@ -928,6 +936,7 @@ function renderBulkBar() {
     <button class="bulk-btn" data-bulk="cancel">${icon('x', 14)}</button>
   ` : `
     ${!state.localMount ? `<button class="bulk-btn" data-bulk="move">${icon('folderInput', 14)} Move</button>` : ''}
+    ${!state.localMount ? `<button class="bulk-btn" data-bulk="rename">${icon('edit', 14)} Rename <span class="pro-pill">PRO</span></button>` : ''}
     ${!state.localMount ? `<button class="bulk-btn" data-bulk="star">${icon('star', 14)} Star</button>` : ''}
     <button class="bulk-btn" data-bulk="zip">${icon('download', 14)} ZIP</button>
     ${!state.localMount ? `<button class="bulk-btn danger" data-bulk="trash">${icon('trash', 14)} Trash</button>` : ''}
@@ -1157,6 +1166,8 @@ async function handleBulkAction(action) {
     toast(!allStarred ? `Starred ${selected.length} files` : `Unstarred ${selected.length} files`);
   } else if (action === 'move') {
     openMoveModal(selected);
+  } else if (action === 'rename') {
+    requirePro('Batch rename', () => openBatchRenameModal(selected));
   } else if (action === 'zip') {
     await exportZipAction(selected);
   } else if (action === 'trash') {
@@ -1188,7 +1199,7 @@ async function handleBulkAction(action) {
       async () => {
         for (const f of selected) {
           await deleteFilePermanently(f.id);
-          if (thumbCache.has(f.id)) { URL.revokeObjectURL(thumbCache.get(f.id)); thumbCache.delete(f.id); }
+          evictThumb(f.id);
         }
         state.files = state.files.filter((f) => !ids.includes(f.id));
         state.selectedIds.clear();
@@ -1200,7 +1211,7 @@ async function handleBulkAction(action) {
 }
 
 async function toggleStar(file) {
-  if (state.localMount) { toast('Starring is available for workspace files.'); return; }
+  if (state.localMount || file.isLocal) { toast('Starring is available for workspace files.'); return; }
   file.starred = !file.starred;
   await saveFile(file);
   render();
@@ -1208,10 +1219,11 @@ async function toggleStar(file) {
 }
 
 async function trashFile(file) {
+  if (state.localMount || file.isLocal) { toast('Switch to your Folio workspace to delete files.'); return; }
   if (file.trashed) {
     openConfirmModal('Delete permanently?', `Remove "${file.name}" forever?`, 'Delete forever', true, async () => {
       await deleteFilePermanently(file.id);
-      if (thumbCache.has(file.id)) { URL.revokeObjectURL(thumbCache.get(file.id)); thumbCache.delete(file.id); }
+      evictThumb(file.id);
       state.files = state.files.filter((x) => x.id !== file.id);
       render();
       toast(`Deleted "${file.name}"`);
@@ -1240,6 +1252,10 @@ function openPreview(list, index) {
       onEditTags: (file) => openTagsModal(file),
       onDelete: (file) => trashFile(file),
       onNavigate: (file) => { state.focusedId = file.id; },
+      onSizeResolved: (file, size) => {
+        file.size = size;
+        if (!file.isLocal) saveFile(file).catch(() => {});
+      },
       toast: (msg) => toast(msg),
       onSaveText: async (file, newText) => {
         if (file.isLocal) {
@@ -1333,10 +1349,15 @@ async function importBackupFile(file) {
     for (const entry of data.files) {
       if (!entry.meta || state.files.some((x) => x.id === entry.meta.id)) continue;
       const blob = entry.dataUrl ? dataUrlToBlob(entry.dataUrl, entry.meta.mime) : new Blob();
+      entry.meta.size = blob.size;
       await saveFile(entry.meta, blob);
       state.files.push(entry.meta);
       importedFiles++;
     }
+    // Old backups may still contain legacy sample entries; clean them out safely.
+    await purgeLegacySamples();
+    state.folders = await getAllFolders();
+    state.files = await getAllFiles();
     render();
     toast(`Imported ${importedFolders} folders and ${importedFiles} files`);
   } catch (err) {
@@ -1488,7 +1509,7 @@ function confirmEmptyTrash() {
   openConfirmModal('Empty Trash?', `Permanently delete all ${trashed.length} items in Trash? This cannot be undone.`, 'Empty Trash', true, async () => {
     for (const f of trashed) {
       await deleteFilePermanently(f.id);
-      if (thumbCache.has(f.id)) { URL.revokeObjectURL(thumbCache.get(f.id)); thumbCache.delete(f.id); }
+      evictThumb(f.id);
     }
     state.files = state.files.filter((f) => !f.trashed);
     render();
@@ -1496,31 +1517,249 @@ function confirmEmptyTrash() {
   });
 }
 
-function removeSampleFilesAction() {
-  openConfirmModal(
-    'Remove sample files?',
-    'This deletes the starter demo files and empty demo folders while keeping any files you added.',
-    'Remove samples',
-    false,
-    async () => {
-      const samples = state.files.filter((f) => f.isSample);
-      for (const f of samples) {
-        await deleteFilePermanently(f.id);
-        if (thumbCache.has(f.id)) { URL.revokeObjectURL(thumbCache.get(f.id)); thumbCache.delete(f.id); }
-      }
-      state.files = state.files.filter((f) => !f.isSample);
-      const sampleFolders = state.folders.filter((d) => d.isSample);
-      for (const d of sampleFolders) {
-        const hasKids = state.files.some((f) => f.folderId === d.id) || state.folders.some((k) => k.parentId === d.id && !k.isSample);
-        if (!hasKids) {
-          await deleteFolderRecord(d.id);
-          state.folders = state.folders.filter((x) => x.id !== d.id);
-        }
-      }
-      setView('all');
-      toast('Removed starter sample files');
+
+// ---------- Folio Pro ----------
+function updateProUI() {
+  const active = isPro();
+  const btn = $('#btn-pro');
+  if (!btn) return;
+  btn.classList.toggle('is-pro', active);
+  const title = $('#pro-cta-title');
+  const sub = $('#pro-cta-sub');
+  const badge = $('#pro-cta-badge');
+  if (title) title.textContent = active ? 'Folio Pro' : 'Upgrade to Pro';
+  if (sub) sub.textContent = active ? 'All premium features unlocked' : 'Batch rename, insights & themes';
+  if (badge) badge.textContent = active ? 'ACTIVE' : 'PRO';
+}
+
+function requirePro(featureLabel, onAllowed) {
+  if (isPro()) { onAllowed(); return; }
+  openProModal(featureLabel);
+}
+
+function openProModal(reason = '') {
+  const active = isPro();
+  const configured = isBillingConfigured();
+  const currentAccent = getAccent();
+  const body = `
+    ${reason && !active ? `<div class="pro-callout">${icon('sparkles', 16)} <span><strong>${escapeHtml(reason)}</strong> is a Folio Pro feature. Upgrade to unlock it instantly.</span></div>` : ''}
+    <div class="pro-hero">
+      <div class="pro-hero-badge">${icon('sparkles', 18)} Folio Pro</div>
+      <h4>${active ? 'Your Pro workspace is active' : 'Do more with your files'}</h4>
+      <p>${active ? 'Thank you for supporting Folio. Manage your Pro features below.' : 'One upgrade unlocks every premium feature on this device.'}</p>
+    </div>
+    <div class="pro-feature-list">
+      ${PRO_FEATURES.map((f) => `
+        <div class="pro-feature">
+          <span class="pro-feature-ico">${icon(f.ico, 18)}</span>
+          <div><strong>${escapeHtml(f.title)}</strong><small>${escapeHtml(f.desc)}</small></div>
+          ${active ? `<span class="pro-check">${icon('check', 15)}</span>` : ''}
+        </div>`).join('')}
+    </div>
+    ${!active ? `
+      <div class="pro-plans">
+        ${PRO_PLANS.map((plan, i) => `
+          <button class="pro-plan-btn ${i === 1 ? 'featured' : ''}" data-plan="${plan.id}">
+            <span class="pro-plan-name">${escapeHtml(plan.name)}${i === 1 ? ' <em>Best value</em>' : ''}</span>
+            <span class="pro-plan-price">${escapeHtml(plan.price)} <small>${escapeHtml(plan.period)}</small></span>
+            <small>${escapeHtml(plan.note)}</small>
+          </button>`).join('')}
+      </div>
+      <p class="pro-billing-note ${configured ? 'hidden' : ''}" id="pro-billing-note">
+        ${icon('info', 14)} Checkout isn't connected yet. Add your payment link to <code>js/billing-config.js</code> to enable purchases.
+      </p>
+    ` : `
+      <div class="pro-section">
+        <div class="pro-section-title">Accent theme</div>
+        <div class="accent-grid" id="accent-grid">
+          ${ACCENT_PRESETS.map((p) => `
+            <button class="accent-swatch ${p.id === currentAccent ? 'active' : ''}" data-accent="${p.id}" title="${escapeHtml(p.name)}" aria-label="${escapeHtml(p.name)}">
+              <span style="background:${p.color}"></span><small>${escapeHtml(p.name)}</small>
+            </button>`).join('')}
+        </div>
+      </div>
+      <div class="pro-section pro-actions-row">
+        <button class="btn" id="pro-insights-btn">${icon('layers', 15)} Workspace insights</button>
+      </div>
+    `}
+  `;
+  openModal({
+    title: active ? 'Folio Pro' : 'Unlock Folio Pro',
+    body,
+    foot: active
+      ? '<button class="btn primary" data-m-close>Done</button>'
+      : '<button class="btn" data-m-close>Not now</button>',
+    onReady: (root) => {
+      root.querySelectorAll('[data-plan]').forEach((btn) => {
+        btn.onclick = async () => {
+          const res = await startCheckout(btn.dataset.plan);
+          if (res.ok) {
+            toast('Opening secure checkout…');
+          } else {
+            root.querySelector('#pro-billing-note')?.classList.remove('hidden');
+            root.querySelector('#pro-billing-note')?.classList.add('pulse-once');
+            toast('Checkout is not connected yet.');
+          }
+        };
+      });
+      root.querySelectorAll('[data-accent]').forEach((btn) => {
+        btn.onclick = () => {
+          applyAccent(btn.dataset.accent);
+          syncThemeColor();
+          root.querySelectorAll('[data-accent]').forEach((b) => b.classList.toggle('active', b === btn));
+          toast('Accent theme updated.');
+        };
+      });
+      const insightsBtn = root.querySelector('#pro-insights-btn');
+      if (insightsBtn) insightsBtn.onclick = () => { closeModal(); openInsightsModal(); };
     }
-  );
+  });
+}
+
+function splitFileName(name) {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return { base: name, ext: '' };
+  return { base: name.slice(0, dot), ext: name.slice(dot) };
+}
+
+function openBatchRenameModal(files) {
+  if (state.localMount) { toast('Switch to your workspace to rename files.'); return; }
+  const targets = files.filter((f) => !f.trashed);
+  if (!targets.length) return;
+  const body = `
+    <div class="pro-callout small">${icon('edit', 15)} <span>Rename ${targets.length} ${targets.length === 1 ? 'file' : 'files'} at once. Extensions stay untouched.</span></div>
+    <div class="field-row">
+      <div class="field"><label for="m-br-find">Find</label><input class="input" id="m-br-find" placeholder="e.g. IMG_" /></div>
+      <div class="field"><label for="m-br-replace">Replace with</label><input class="input" id="m-br-replace" placeholder="e.g. Photo_" /></div>
+    </div>
+    <div class="field-row three">
+      <div class="field"><label for="m-br-prefix">Prefix</label><input class="input" id="m-br-prefix" placeholder="Optional" /></div>
+      <div class="field"><label for="m-br-suffix">Suffix</label><input class="input" id="m-br-suffix" placeholder="Optional" /></div>
+      <div class="field"><label for="m-br-number">Numbering</label><input class="input" id="m-br-number" type="number" min="1" step="1" placeholder="Start #" /></div>
+    </div>
+    <label class="check-row"><input type="checkbox" id="m-br-case" /> Match case</label>
+    <div class="br-preview-title">Preview</div>
+    <div class="br-preview" id="m-br-preview"></div>
+  `;
+  const compute = (root) => {
+    const find = root.querySelector('#m-br-find').value;
+    const replace = root.querySelector('#m-br-replace').value;
+    const prefix = root.querySelector('#m-br-prefix').value;
+    const suffix = root.querySelector('#m-br-suffix').value;
+    const numbering = root.querySelector('#m-br-number').value;
+    const matchCase = root.querySelector('#m-br-case').checked;
+    const startNum = numbering ? parseInt(numbering, 10) : null;
+    const proposed = targets.map((f, i) => {
+      const { base, ext } = splitFileName(f.name);
+      let next = base;
+      if (find) {
+        next = matchCase
+          ? next.split(find).join(replace)
+          : next.replace(new RegExp(find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), replace);
+      }
+      if (startNum !== null && Number.isFinite(startNum)) next = `${next} ${startNum + i}`;
+      next = `${prefix}${next}${suffix}`.trim();
+      return { file: f, nextName: `${next || base}${ext}`, changed: `${next || base}${ext}` !== f.name };
+    });
+    // Validate duplicates inside the batch and against untouched files
+    const counts = new Map();
+    const targetIds = new Set(targets.map((f) => f.id));
+    state.files.forEach((f) => {
+      if (!f.trashed && !targetIds.has(f.id)) counts.set(`${f.folderId || ''}/${f.name.toLowerCase()}`, 1);
+    });
+    let error = '';
+    proposed.forEach((p) => {
+      if (!p.nextName || /[\\/]/.test(p.nextName) || p.nextName === '.' || p.nextName === '..') error = 'One or more resulting names are invalid.';
+      const key = `${p.file.folderId || ''}/${p.nextName.toLowerCase()}`;
+      if (counts.has(key)) error = `Name conflict: "${p.nextName}" already exists.`;
+      counts.set(key, 1);
+    });
+    return { proposed, error };
+  };
+  openModal({
+    title: 'Batch rename',
+    body,
+    foot: '<button class="btn" data-m-close>Cancel</button><button class="btn primary" id="m-br-apply">Rename files</button>',
+    onReady: (root) => {
+      const preview = root.querySelector('#m-br-preview');
+      const applyBtn = root.querySelector('#m-br-apply');
+      const refreshPreview = () => {
+        const { proposed, error } = compute(root);
+        preview.innerHTML = proposed.slice(0, 8).map((p) => `
+          <div class="br-row ${p.changed ? '' : 'unchanged'}">
+            <span class="br-old">${escapeHtml(p.file.name)}</span>
+            ${icon('chevronRight', 13)}
+            <span class="br-new">${escapeHtml(p.nextName)}</span>
+          </div>`).join('') + (proposed.length > 8 ? `<div class="br-more">+ ${proposed.length - 8} more files</div>` : '')
+          + (error ? `<div class="br-error">${escapeHtml(error)}</div>` : '');
+        applyBtn.disabled = Boolean(error) || !proposed.some((p) => p.changed);
+      };
+      ['#m-br-find', '#m-br-replace', '#m-br-prefix', '#m-br-suffix', '#m-br-number', '#m-br-case'].forEach((sel) => {
+        root.querySelector(sel).addEventListener('input', refreshPreview);
+        root.querySelector(sel).addEventListener('change', refreshPreview);
+      });
+      refreshPreview();
+      applyBtn.onclick = async () => {
+        const { proposed, error } = compute(root);
+        if (error) return;
+        const changed = proposed.filter((p) => p.changed);
+        if (!changed.length) { closeModal(); return; }
+        applyBtn.disabled = true;
+        applyBtn.textContent = 'Renaming…';
+        changed.forEach((p) => { p.file.name = p.nextName; p.file.updatedAt = Date.now(); });
+        await saveFilesBatch(changed.map((p) => p.file));
+        state.selectedIds.clear();
+        closeModal();
+        render();
+        toast(`Renamed ${changed.length} ${changed.length === 1 ? 'file' : 'files'}`);
+      };
+    }
+  });
+}
+
+function openInsightsModal() {
+  const files = activeFiles();
+  const live = files.filter((f) => !f.trashed);
+  const totalSize = live.reduce((sum, f) => sum + (f.size || 0), 0);
+  const categories = new Map();
+  live.forEach((f) => {
+    const cat = getCategory(f.mime, f.name);
+    const item = categories.get(cat) || { size: 0, count: 0 };
+    item.size += f.size || 0;
+    item.count += 1;
+    categories.set(cat, item);
+  });
+  const catRows = Array.from(categories.entries()).sort((a, b) => b[1].size - a[1].size);
+  const largest = [...live].sort((a, b) => (b.size || 0) - (a.size || 0)).slice(0, 5);
+  const starred = live.filter((f) => f.starred).length;
+  const trashed = files.length - live.length;
+  const folderCount = activeFolders().length;
+  const body = `
+    <div class="insight-stats">
+      <div class="insight-stat"><strong>${live.length}</strong><span>Files</span></div>
+      <div class="insight-stat"><strong>${folderCount}</strong><span>Folders</span></div>
+      <div class="insight-stat"><strong>${formatBytes(totalSize)}</strong><span>Total size</span></div>
+      <div class="insight-stat"><strong>${starred}</strong><span>Starred</span></div>
+      <div class="insight-stat"><strong>${trashed}</strong><span>In trash</span></div>
+    </div>
+    <div class="insight-section-title">Storage by type</div>
+    ${catRows.length ? `<div class="insight-bars">${catRows.map(([cat, info]) => {
+      const pct = totalSize ? Math.round((info.size / totalSize) * 100) : 0;
+      return `<div class="insight-bar-row">
+        <div class="insight-bar-head"><span>${escapeHtml(cat)} <small>(${info.count})</small></span><span>${formatBytes(info.size)} · ${pct}%</span></div>
+        <div class="insight-track"><div class="insight-fill" style="width:${Math.max(3, pct)}%"></div></div>
+      </div>`;
+    }).join('')}</div>` : '<p class="muted" style="margin:0">Add files to see a storage breakdown.</p>'}
+    <div class="insight-section-title">Largest files</div>
+    ${largest.length ? `<div class="insight-largest">${largest.map((f) => `
+      <div class="insight-file-row">${fileCategoryIcon(getCategory(f.mime, f.name), 16)}<span>${escapeHtml(f.name)}</span><small>${formatBytes(f.size || 0)}</small></div>
+    `).join('')}</div>` : '<p class="muted" style="margin:0">No files yet.</p>'}
+  `;
+  openModal({
+    title: 'Workspace insights',
+    body,
+    foot: `<button class="btn primary" data-m-close>Close</button>`
+  });
 }
 
 // Add / Upload Quick Sheet
@@ -1552,6 +1791,19 @@ function openAddMenu() {
   });
 }
 
+function bindColorSwatches(root, selectedColor, onPick) {
+  root.querySelectorAll('[data-sw]').forEach((btn) => {
+    btn.onclick = () => {
+      onPick(btn.dataset.sw);
+      root.querySelectorAll('[data-sw]').forEach((x) => {
+        const active = x === btn;
+        x.classList.toggle('active', active);
+        x.innerHTML = active ? icon('check', 14) : '';
+      });
+    };
+  });
+}
+
 function openNewFolderModal(parentId = undefined) {
   if (state.localMount) { toast('Switch to workspace to create folders.'); return; }
   const targetParent = parentId !== undefined ? parentId : (state.view === 'folder' ? state.currentFolderId : null);
@@ -1577,14 +1829,7 @@ function openNewFolderModal(parentId = undefined) {
     onReady: (root) => {
       const inp = $('#m-fld-name');
       inp.focus();
-      root.querySelectorAll('[data-sw]').forEach((b) => {
-        b.onclick = () => {
-          chosenColor = b.dataset.sw;
-          root.querySelectorAll('[data-sw]').forEach((x) => { x.classList.remove('active'); x.innerHTML = ''; });
-          b.classList.add('active');
-          b.innerHTML = icon('check', 14);
-        };
-      });
+      bindColorSwatches(root, chosenColor, (c) => { chosenColor = c; });
       const save = async () => {
         const name = inp.value.trim();
         if (!name) { inp.focus(); return; }
@@ -1610,6 +1855,7 @@ function openNewFolderModal(parentId = undefined) {
 }
 
 function openNewNoteModal() {
+  if (state.localMount) { toast('Switch to your Folio workspace to create notes.'); return; }
   openModal({
     title: 'New Quick Note',
     body: `
@@ -1752,7 +1998,7 @@ function openFolderMenu(folder) {
                 for (const k of kids) { k.parentId = folder.parentId || null; await saveFolder(k); }
                 await deleteFolderRecord(folder.id);
                 state.folders = state.folders.filter((x) => x.id !== folder.id);
-                if (state.currentFolderId === folder.id) state.view = 'all';
+                if (state.currentFolderId === folder.id) { state.view = 'all'; state.currentFolderId = null; }
                 render();
                 toast(`Deleted folder "${folder.name}"`);
               }
@@ -1782,13 +2028,7 @@ function openEditFolderModal(folder) {
     `,
     foot: `<button class="btn" data-m-close>Cancel</button><button class="btn primary" id="m-ef-save">Save</button>`,
     onReady: (root) => {
-      root.querySelectorAll('[data-sw]').forEach((b) => {
-        b.onclick = () => {
-          color = b.dataset.sw;
-          root.querySelectorAll('[data-sw]').forEach((x) => { x.classList.remove('active'); x.innerHTML = ''; });
-          b.classList.add('active'); b.innerHTML = icon('check', 14);
-        };
-      });
+      bindColorSwatches(root, color, (c) => { color = c; });
       $('#m-ef-save').onclick = async () => {
         const name = $('#m-ef-name').value.trim();
         if (!name) return;
@@ -1803,6 +2043,7 @@ function openEditFolderModal(folder) {
 }
 
 function openRenameModal(file) {
+  if (state.localMount || file.isLocal) { toast('Switch to your Folio workspace to rename files.'); return; }
   openModal({
     title: 'Rename File',
     body: `
@@ -1882,6 +2123,7 @@ function openMoveModal(filesToMove) {
 }
 
 function openTagsModal(file) {
+  if (state.localMount || file.isLocal) { toast('Switch to your Folio workspace to edit tags.'); return; }
   let color = file.color || null;
   openModal({
     title: 'Tags, Label & Note',
@@ -1999,10 +2241,17 @@ function openCommandPalette() {
       { group: 'Actions', label: 'New folder', ico: 'folderPlus', run: () => openNewFolderModal() },
       { group: 'Actions', label: 'New Markdown note', ico: 'filePlus', run: () => openNewNoteModal() },
       { group: 'Actions', label: 'Toggle light / dark theme', ico: state.theme === 'dark' ? 'sun' : 'moon', run: () => applyTheme(state.theme === 'dark' ? 'light' : 'dark') },
-      { group: 'Actions', label: `Switch to ${state.layout === 'grid' ? 'list' : 'grid'} view`, ico: state.layout === 'grid' ? 'list' : 'grid', run: () => { state.layout = state.layout === 'grid' ? 'list' : 'grid'; savePref('layout', state.layout); render(); } },
+      { group: 'Actions', label: `Switch to ${state.layout === 'grid' ? 'list' : 'grid'} view`, ico: state.layout === 'grid' ? 'list' : 'grid', run: () => setLayout(state.layout === 'grid' ? 'list' : 'grid') },
       { group: 'Actions', label: 'Open local folder (desktop)', ico: 'hardDrive', run: () => mountLocalFolderAction() },
       { group: 'Actions', label: 'Export all files as ZIP', ico: 'archive', run: () => exportZipAction(activeFiles().filter((f) => !f.trashed)) },
-      { group: 'Actions', label: 'Install Folio as an app', ico: 'smartphone', run: () => openInstallModal() }
+      { group: 'Actions', label: 'Install Folio as an app', ico: 'smartphone', run: () => openInstallModal() },
+      { group: 'Pro', label: 'Batch rename selected files', ico: 'edit', meta: isPro() ? 'Pro' : 'Locked', run: () => {
+        const sel = activeFiles().filter((f) => state.selectedIds.has(f.id) && !f.trashed);
+        if (!sel.length) { toast('Select files first, then run Batch rename.'); return; }
+        requirePro('Batch rename', () => openBatchRenameModal(sel));
+      } },
+      { group: 'Pro', label: 'Workspace insights', ico: 'layers', meta: isPro() ? 'Pro' : 'Locked', run: () => requirePro('Workspace insights', openInsightsModal) },
+      { group: 'Pro', label: isPro() ? 'Manage Folio Pro & themes' : 'Upgrade to Folio Pro', ico: 'sparkles', run: () => openProModal() }
     ];
     const folderHits = activeFolders().map((f) => ({
       group: 'Folders', label: f.name, meta: 'Folder', ico: 'folder',
@@ -2068,14 +2317,15 @@ function bindEvents() {
   $('#btn-mobile-add').onclick = openAddMenu;
   $('#btn-top-upload').onclick = () => els.inputFiles.click();
   $('#btn-new-folder-side').onclick = () => openNewFolderModal();
+  $('#btn-pro')?.addEventListener('click', () => openProModal());
   $('#btn-cmd-palette').onclick = openCommandPalette;
   els.btnThemeToggle.onclick = () => applyTheme(state.theme === 'dark' ? 'light' : 'dark');
   els.btnInstallApp.onclick = openInstallModal;
   $('#btn-unmount-local').onclick = () => { state.localMount = null; setView('all'); toast('Disconnected local folder'); };
   $('#btn-import-local').onclick = copyLocalMountToWorkspace;
 
-  els.btnViewGrid.onclick = () => { state.layout = 'grid'; savePref('layout', 'grid'); render(); };
-  els.btnViewList.onclick = () => { state.layout = 'list'; savePref('layout', 'list'); render(); };
+  els.btnViewGrid.onclick = () => setLayout('grid');
+  els.btnViewList.onclick = () => setLayout('list');
   els.btnSelectMode.onclick = () => {
     state.selectMode = !state.selectMode;
     if (!state.selectMode) state.selectedIds.clear();
@@ -2204,14 +2454,6 @@ function bindEvents() {
   });
 }
 
-// Service Worker registration (safely guarded for sandbox/file previews)
-function registerServiceWorker() {
-  if (!('serviceWorker' in navigator)) return;
-  const okProto = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
-  if (!okProto) return;
-  navigator.serviceWorker.register('./sw.js').catch(() => {});
-}
-
 // App bootstrap
 async function init() {
   initStaticIcons();
@@ -2232,23 +2474,12 @@ async function init() {
 
   bindEvents();
 
-  // Load persisted data or seed welcoming sample workspace on first launch
-  const seeded = await getMeta('seeded_v1', false);
+  // Load persisted workspace (clean start, purge legacy sample records if any)
+  applyAccent(getAccent());
+  syncThemeColor();
+  await purgeLegacySamples();
   state.folders = await getAllFolders();
   state.files = await getAllFiles();
-
-  if (!seeded && state.folders.length === 0 && state.files.length === 0) {
-    const sample = createSampleWorkspace();
-    for (const fld of sample.folders) {
-      await saveFolder(fld);
-      state.folders.push(fld);
-    }
-    for (const entry of sample.files) {
-      await saveFile(entry.meta, entry.blob);
-      state.files.push(entry.meta);
-    }
-    await setMeta('seeded_v1', true);
-  }
 
   // Handle PWA shortcut query params (?action=search|upload, ?view=starred)
   try {
@@ -2262,8 +2493,8 @@ async function init() {
     els.btnInstallApp.classList.add('hidden');
   }
 
+  updateProUI();
   render();
-  registerServiceWorker();
 
   // Ask the browser to keep this workspace even under storage pressure
   try { navigator.storage?.persist?.().catch(() => {}); } catch {}
@@ -2271,6 +2502,23 @@ async function init() {
   if (await isMemoryFallback()) {
     toast('Browser storage is restricted here — using limited fallback storage.', null, 5500);
   }
+
+  // Integration hook for the billing page / license backend added later.
+  window.FolioPro = {
+    activate(entitlement) {
+      setProEntitlement(entitlement);
+      updateProUI();
+      render();
+    },
+    deactivate() {
+      setProEntitlement(null);
+      applyAccent('blue');
+      syncThemeColor();
+      updateProUI();
+      render();
+    },
+    open() { openProModal(); }
+  };
 }
 
 init();

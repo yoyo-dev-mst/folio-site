@@ -1,15 +1,17 @@
-const CACHE_NAME = 'folio-shell-v2';
+const CACHE_PREFIX = 'folio-shell-';
+const CACHE_NAME = `${CACHE_PREFIX}v4`;
 const SHELL_ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
   './css/styles.css',
   './js/app.js',
+  './js/billing-config.js',
   './js/db.js',
   './js/fs-bridge.js',
   './js/icons.js',
   './js/preview.js',
-  './js/sample-data.js',
+  './js/pro.js',
   './js/utils.js',
   './icons/icon.svg',
   './icons/icon-192.png',
@@ -29,29 +31,58 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(
-        keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))
+        keys
+          .filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME)
+          .map((k) => caches.delete(k))
       ))
       .then(() => self.clients.claim())
   );
 });
 
-// Code & HTML are fetched network-first so updates show up immediately,
+// Code & HTML are fetched network-first so updates show up immediately;
 // icons and other static files are served cache-first with a background refresh.
 const CODE_FILE = /\.(?:html|js|css|webmanifest)$/i;
 
-async function networkFirst(req, fallbackUrl) {
+function scopeUrl(path) {
+  return new URL(path, self.registration.scope).href;
+}
+
+async function networkFirst(req, fallbackPath) {
   const cache = await caches.open(CACHE_NAME);
+  const fallbackUrl = fallbackPath ? scopeUrl(fallbackPath) : null;
   try {
     const res = await fetch(req);
-    if (res && res.ok) cache.put(fallbackUrl || req, res.clone());
+    if (res && res.ok) {
+      const key = fallbackUrl || req;
+      cache.put(key, res.clone()).catch(() => {});
+    }
     return res;
   } catch {
-    const cached = await cache.match(req);
+    const cached = await cache.match(req, { ignoreSearch: true });
     if (cached) return cached;
     if (fallbackUrl) {
       const shell = await cache.match(fallbackUrl);
       if (shell) return shell;
     }
+    return new Response('Offline', { status: 503, statusText: 'Offline' });
+  }
+}
+
+async function cacheFirst(req) {
+  const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(req);
+  const network = fetch(req)
+    .then((res) => {
+      if (res && res.ok) cache.put(req, res.clone()).catch(() => {});
+      return res;
+    });
+  if (cached) {
+    network.catch(() => {});
+    return cached;
+  }
+  try {
+    return await network;
+  } catch {
     return new Response('Offline', { status: 503, statusText: 'Offline' });
   }
 }
@@ -73,20 +104,5 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  event.respondWith(
-    caches.match(req).then((cached) => {
-      if (cached) {
-        fetch(req)
-          .then((res) => {
-            if (res && res.ok) caches.open(CACHE_NAME).then((cache) => cache.put(req, res.clone()));
-          })
-          .catch(() => {});
-        return cached;
-      }
-      return fetch(req).then((res) => {
-        if (res && res.ok) caches.open(CACHE_NAME).then((cache) => cache.put(req, res.clone()));
-        return res;
-      });
-    })
-  );
+  event.respondWith(cacheFirst(req));
 });
