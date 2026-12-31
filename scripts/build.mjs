@@ -42,19 +42,28 @@ function runEsbuild(bin) {
 function dataUri(rel) {
   const file = r(rel);
   const ext = path.extname(rel).slice(1).toLowerCase();
-  const mime = ext === 'svg' ? 'image/svg+xml' : `image/${ext}`;
+  const mime = ext === 'svg' ? 'image/svg+xml' : ext === 'woff2' ? 'font/woff2' : `image/${ext}`;
   return `data:${mime};base64,${fs.readFileSync(file).toString('base64')}`;
 }
 
 function buildSingleFile() {
   let html = fs.readFileSync(r('index.html'), 'utf8');
-  const css = fs.readFileSync(r('css/styles.css'), 'utf8');
+  let css = fs.readFileSync(r('css/styles.css'), 'utf8');
   const bundle = fs.readFileSync(r('js/folio.bundle.js'), 'utf8');
 
+  for (const font of [
+    'fonts/readex-pro-arabic-400.woff2',
+    'fonts/readex-pro-arabic-600.woff2',
+    'fonts/readex-pro-latin-400.woff2',
+    'fonts/readex-pro-latin-600.woff2'
+  ]) {
+    css = css.split(`../${font}`).join(dataUri(font));
+  }
   html = html.replace(
     '<link rel="stylesheet" href="./css/styles.css" />',
     `<style>\n${css}\n</style>`
   );
+  html = html.replace(/\s*<link rel="preload" href="\.\/fonts\/[^"]+"[^>]*\/>/g, '');
   html = html.replace(/\s*<link rel="manifest" href="\.\/manifest\.webmanifest" \/>/, '');
   for (const asset of ['icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable.png']) {
     html = html.split(`./${asset}`).join(dataUri(asset));

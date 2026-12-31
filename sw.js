@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'folio-shell-';
-const CACHE_NAME = `${CACHE_PREFIX}v6`;
+const CACHE_NAME = `${CACHE_PREFIX}v7`;
 // Core shell only: PDF.js vendor files (~1.4 MB) are cached on first use instead.
 const SHELL_ASSETS = [
   './',
@@ -7,18 +7,21 @@ const SHELL_ASSETS = [
   './manifest.webmanifest',
   './css/styles.css',
   './js/app.js',
-  './js/billing-config.js',
+  './js/appearance.js',
   './js/db.js',
   './js/duplicates.js',
   './js/fs-bridge.js',
   './js/i18n.js',
   './js/icons.js',
   './js/preview.js',
-  './js/pro.js',
   './js/pwa.js',
   './js/search.js',
   './js/thumbs.js',
   './js/utils.js',
+  './fonts/readex-pro-arabic-400.woff2',
+  './fonts/readex-pro-arabic-600.woff2',
+  './fonts/readex-pro-latin-400.woff2',
+  './fonts/readex-pro-latin-600.woff2',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',

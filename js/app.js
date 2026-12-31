@@ -11,10 +11,7 @@ import {
   getStorageEstimate, loadWorkspace, getMeta, setMeta, deleteMeta,
   blobToBase64, dataUrlToBlob, isMemoryFallback
 } from './db.js';
-import {
-  isPro, PRO_FEATURES, PRO_PLANS, ACCENT_PRESETS, isBillingConfigured,
-  startCheckout, getAccent, applyAccent, setProEntitlement
-} from './pro.js';
+import { ACCENT_PRESETS, getAccent, applyAccent } from './appearance.js';
 import {
   isLocalFolderSupported, pickLocalFolder, scanLocalFolder,
   readLocalFileBlob, writeLocalFileText
@@ -286,8 +283,8 @@ function setLayout(layout) {
 function syncThemeColor() {
   const metaTheme = $('#meta-theme-color');
   if (!metaTheme) return;
-  const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
-  metaTheme.setAttribute('content', state.theme === 'dark' ? '#0B1120' : (accent || '#2F6FED'));
+  const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+  metaTheme.setAttribute('content', bg || (state.theme === 'dark' ? '#13110f' : '#f5f1e8'));
 }
 
 function applyTheme(theme) {
@@ -589,14 +586,14 @@ function renderSidebar() {
   const tools = [
     { id: 'local', label: t(state.localMount ? 'Switch local folder' : 'Open local folder'), ico: 'hardDrive' },
     { id: 'duplicates', label: t('Find duplicates'), ico: 'copy' },
-    { id: 'insights', label: t('Workspace insights'), ico: 'layers', pro: true },
+    { id: 'insights', label: t('Workspace insights'), ico: 'layers' },
     { id: 'zip', label: t('Export all as ZIP'), ico: 'archive' },
     { id: 'backup', label: t('Backup workspace'), ico: 'download' },
     { id: 'restore', label: t('Import backup'), ico: 'upload' },
     { id: 'shortcuts', label: t('Keyboard shortcuts'), ico: 'keyboard' }
   ];
   els.navTools.innerHTML = tools.map((tool) => `
-    <li><button class="nav-item" data-tool="${tool.id}">${icon(tool.ico, 16)}<span class="nav-title">${tool.label}</span>${tool.pro ? `<span class="pro-pill">PRO</span>` : ''}</button></li>
+    <li><button class="nav-item" data-tool="${tool.id}">${icon(tool.ico, 16)}<span class="nav-title">${tool.label}</span></button></li>
   `).join('');
   els.navTools.querySelectorAll('[data-tool]').forEach((btn) => {
     btn.onclick = () => {
@@ -604,7 +601,7 @@ function renderSidebar() {
       const id = btn.dataset.tool;
       if (id === 'local') mountLocalFolderAction();
       else if (id === 'duplicates') findDuplicatesAction();
-      else if (id === 'insights') requirePro(t('Workspace insights'), openInsightsModal);
+      else if (id === 'insights') openInsightsModal();
       else if (id === 'zip') exportZipAction(activeFiles().filter((f) => !f.trashed));
       else if (id === 'backup') exportBackupAction();
       else if (id === 'restore') els.inputBackup.click();
@@ -1167,7 +1164,7 @@ function renderBulkBar() {
     <button class="bulk-btn" data-bulk="cancel">${icon('x', 14)}</button>
   ` : `
     ${!state.localMount ? `<button class="bulk-btn" data-bulk="move">${icon('folderInput', 14)} ${t('Move')}</button>` : ''}
-    ${!state.localMount ? `<button class="bulk-btn" data-bulk="rename">${icon('edit', 14)} ${t('Rename')} <span class="pro-pill">PRO</span></button>` : ''}
+    ${!state.localMount ? `<button class="bulk-btn" data-bulk="rename">${icon('edit', 14)} ${t('Rename')}</button>` : ''}
     ${!state.localMount ? `<button class="bulk-btn" data-bulk="tag">${icon('tag', 14)} ${t('Tags')}</button>` : ''}
     ${!state.localMount ? `<button class="bulk-btn" data-bulk="color">${icon('palette', 14)} ${t('Label')}</button>` : ''}
     ${!state.localMount ? `<button class="bulk-btn" data-bulk="star">${icon('star', 14)} ${t('Star')}</button>` : ''}
@@ -1437,7 +1434,7 @@ async function handleBulkAction(action) {
   } else if (action === 'move') {
     openMoveModal(selected);
   } else if (action === 'rename') {
-    requirePro('Batch rename', () => openBatchRenameModal(selected));
+    openBatchRenameModal(selected);
   } else if (action === 'tag') {
     openBulkTagsModal(selected);
   } else if (action === 'color') {
@@ -1946,100 +1943,39 @@ function confirmEmptyTrash() {
 }
 
 
-// ---------- Folio Pro ----------
-function updateProUI() {
-  const active = isPro();
-  const btn = $('#btn-pro');
-  if (!btn) return;
-  btn.classList.toggle('is-pro', active);
-  const title = $('#pro-cta-title');
-  const sub = $('#pro-cta-sub');
-  const badge = $('#pro-cta-badge');
-  if (title) title.textContent = active ? 'Folio Pro' : t('Upgrade to Pro');
-  if (sub) sub.textContent = active ? t('All premium features unlocked') : t('Batch rename, insights & themes');
-  if (badge) badge.textContent = active ? t('ACTIVE') : 'PRO';
-}
-
-function requirePro(featureLabel, onAllowed) {
-  if (isPro()) { onAllowed(); return; }
-  openProModal(featureLabel);
-}
-
-function openProModal(reason = '') {
-  const active = isPro();
-  const configured = isBillingConfigured();
+// ---------- Appearance (Themes) ----------
+function openAppearanceModal() {
   const currentAccent = getAccent();
   const body = `
-    ${reason && !active ? `<div class="pro-callout">${icon('sparkles', 16)} <span><strong>${escapeHtml(reason)}</strong> is a Folio Pro feature. Upgrade to unlock it instantly.</span></div>` : ''}
-    <div class="pro-hero">
-      <div class="pro-hero-badge">${icon('sparkles', 18)} Folio Pro</div>
-      <h4>${active ? 'Your Pro workspace is active' : 'Do more with your files'}</h4>
-      <p>${active ? 'Thank you for supporting Folio. Manage your Pro features below.' : 'One upgrade unlocks every premium feature on this device.'}</p>
+    <div class="appearance-preview" aria-hidden="true">
+      <span class="appearance-preview-dot"></span>
+      <span class="appearance-preview-lines"><i></i><i></i></span>
     </div>
-    <div class="pro-feature-list">
-      ${PRO_FEATURES.map((f) => `
-        <div class="pro-feature">
-          <span class="pro-feature-ico">${icon(f.ico, 18)}</span>
-          <div><strong>${escapeHtml(f.title)}</strong><small>${escapeHtml(f.desc)}</small></div>
-          ${active ? `<span class="pro-check">${icon('check', 15)}</span>` : ''}
-        </div>`).join('')}
+    <div class="appearance-section-title">${t('Accent color')}</div>
+    <div class="accent-grid" id="accent-grid" role="radiogroup" aria-label="${escapeHtml(t('Accent color'))}">
+      ${ACCENT_PRESETS.map((p) => `
+        <button class="accent-swatch ${p.id === currentAccent ? 'active' : ''}" data-accent="${p.id}" title="${escapeHtml(t(p.name))}" aria-label="${escapeHtml(t(p.name))}" aria-pressed="${p.id === currentAccent}">
+          <span style="background:${p.color}"></span><small>${escapeHtml(t(p.name))}</small>
+        </button>`).join('')}
     </div>
-    ${!active ? `
-      <div class="pro-plans">
-        ${PRO_PLANS.map((plan, i) => `
-          <button class="pro-plan-btn ${i === 1 ? 'featured' : ''}" data-plan="${plan.id}">
-            <span class="pro-plan-name">${escapeHtml(plan.name)}${i === 1 ? ' <em>Best value</em>' : ''}</span>
-            <span class="pro-plan-price">${escapeHtml(plan.price)} <small>${escapeHtml(plan.period)}</small></span>
-            <small>${escapeHtml(plan.note)}</small>
-          </button>`).join('')}
-      </div>
-      <p class="pro-billing-note ${configured ? 'hidden' : ''}" id="pro-billing-note">
-        ${icon('info', 14)} Checkout isn't connected yet. Add your payment link to <code>js/billing-config.js</code> to enable purchases.
-      </p>
-    ` : `
-      <div class="pro-section">
-        <div class="pro-section-title">Accent theme</div>
-        <div class="accent-grid" id="accent-grid">
-          ${ACCENT_PRESETS.map((p) => `
-            <button class="accent-swatch ${p.id === currentAccent ? 'active' : ''}" data-accent="${p.id}" title="${escapeHtml(p.name)}" aria-label="${escapeHtml(p.name)}">
-              <span style="background:${p.color}"></span><small>${escapeHtml(p.name)}</small>
-            </button>`).join('')}
-        </div>
-      </div>
-      <div class="pro-section pro-actions-row">
-        <button class="btn" id="pro-insights-btn">${icon('layers', 15)} Workspace insights</button>
-      </div>
-    `}
   `;
   openModal({
-    title: active ? 'Folio Pro' : 'Unlock Folio Pro',
+    title: t('Themes'),
     body,
-    foot: active
-      ? '<button class="btn primary" data-m-close>Done</button>'
-      : '<button class="btn" data-m-close>Not now</button>',
+    foot: `<button class="btn primary" data-m-close>${t('Done')}</button>`,
     onReady: (root) => {
-      root.querySelectorAll('[data-plan]').forEach((btn) => {
-        btn.onclick = async () => {
-          const res = await startCheckout(btn.dataset.plan);
-          if (res.ok) {
-            toast('Opening secure checkout…');
-          } else {
-            root.querySelector('#pro-billing-note')?.classList.remove('hidden');
-            root.querySelector('#pro-billing-note')?.classList.add('pulse-once');
-            toast('Checkout is not connected yet.');
-          }
-        };
-      });
       root.querySelectorAll('[data-accent]').forEach((btn) => {
         btn.onclick = () => {
           applyAccent(btn.dataset.accent);
           syncThemeColor();
-          root.querySelectorAll('[data-accent]').forEach((b) => b.classList.toggle('active', b === btn));
-          toast('Accent theme updated.');
+          root.querySelectorAll('[data-accent]').forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle('active', active);
+            b.setAttribute('aria-pressed', active ? 'true' : 'false');
+          });
+          toast(t('Accent updated'));
         };
       });
-      const insightsBtn = root.querySelector('#pro-insights-btn');
-      if (insightsBtn) insightsBtn.onclick = () => { closeModal(); openInsightsModal(); };
     }
   });
 }
@@ -2055,7 +1991,7 @@ function openBatchRenameModal(files) {
   const targets = files.filter((f) => !f.trashed);
   if (!targets.length) return;
   const body = `
-    <div class="pro-callout small">${icon('edit', 15)} <span>Rename ${targets.length} ${targets.length === 1 ? 'file' : 'files'} at once. Extensions stay untouched.</span></div>
+    <div class="callout small">${icon('edit', 15)} <span>Rename ${targets.length} ${targets.length === 1 ? 'file' : 'files'} at once. Extensions stay untouched.</span></div>
     <div class="field-row">
       <div class="field"><label for="m-br-find">Find</label><input class="input" id="m-br-find" placeholder="e.g. IMG_" /></div>
       <div class="field"><label for="m-br-replace">Replace with</label><input class="input" id="m-br-replace" placeholder="e.g. Photo_" /></div>
@@ -2766,13 +2702,13 @@ function openCommandPalette() {
       { group: 'Actions', label: t('Install Folio as an app'), ico: 'smartphone', run: () => openInstallModal() },
       { group: 'Actions', label: t('Keyboard shortcuts'), ico: 'keyboard', run: () => openShortcutsModal() },
       { group: 'Actions', label: t('Switch language'), ico: 'command', run: () => toggleLanguage() },
-      { group: 'Pro', label: t('Batch rename selected files'), ico: 'edit', meta: isPro() ? 'Pro' : t('Locked'), run: () => {
+      { group: 'Actions', label: t('Themes'), ico: 'palette', meta: t('Accent color'), run: () => openAppearanceModal() },
+      { group: 'Actions', label: t('Batch rename selected files'), ico: 'edit', run: () => {
         const sel = activeFiles().filter((f) => state.selectedIds.has(f.id) && !f.trashed);
         if (!sel.length) { toast(t('Select files first, then run Batch rename.')); return; }
-        requirePro(t('Batch rename'), () => openBatchRenameModal(sel));
+        openBatchRenameModal(sel);
       } },
-      { group: 'Pro', label: t('Workspace insights'), ico: 'layers', meta: isPro() ? 'Pro' : t('Locked'), run: () => requirePro(t('Workspace insights'), openInsightsModal) },
-      { group: 'Pro', label: isPro() ? t('Manage Folio Pro & themes') : t('Upgrade to Folio Pro'), ico: 'sparkles', run: () => openProModal() }
+      { group: 'Actions', label: t('Workspace insights'), ico: 'layers', run: () => openInsightsModal() }
     ];
     const folderHits = activeFolders().map((f) => ({
       group: t('Folders'), label: f.name, meta: t('Folder'), ico: 'folder',
@@ -2838,7 +2774,7 @@ function bindEvents() {
   $('#btn-mobile-add').onclick = openAddMenu;
   $('#btn-top-upload').onclick = () => els.inputFiles.click();
   $('#btn-new-folder-side').onclick = () => openNewFolderModal();
-  $('#btn-pro')?.addEventListener('click', () => openProModal());
+  $('#btn-themes')?.addEventListener('click', openAppearanceModal);
   $('#btn-cmd-palette').onclick = openCommandPalette;
   els.btnThemeToggle.onclick = () => applyTheme(state.theme === 'dark' ? 'light' : 'dark');
   els.btnLangToggle.onclick = toggleLanguage;
@@ -3052,7 +2988,6 @@ async function init() {
     els.btnInstallApp.classList.add('hidden');
   }
 
-  updateProUI();
   render();
 
   // Ask the browser to keep this workspace even under storage pressure
@@ -3061,23 +2996,6 @@ async function init() {
   if (await isMemoryFallback()) {
     toast('Browser storage is restricted here — using limited fallback storage.', null, 5500);
   }
-
-  // Integration hook for the billing page / license backend added later.
-  window.FolioPro = {
-    activate(entitlement) {
-      setProEntitlement(entitlement);
-      updateProUI();
-      render();
-    },
-    deactivate() {
-      setProEntitlement(null);
-      applyAccent('blue');
-      syncThemeColor();
-      updateProUI();
-      render();
-    },
-    open() { openProModal(); }
-  };
 }
 
 init();

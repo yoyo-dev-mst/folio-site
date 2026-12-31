@@ -9,28 +9,13 @@ A fast, offline-first file manager that runs on both **phones** and **computers*
 - **Faster List Rendering**: Delegated event handling, a single-pass workspace load, lazy thumbnail generation (IntersectionObserver + IndexedDB cache), and cached storage quota estimates.
 - **Quick Organization & Arrangement**: Nested folders, drag-and-drop onto folders, drag-and-drop **manual card ordering**, color labels, tags, starred favorites, bulk multi-select (including Shift-click range and Select all), bulk move/rename/tag/color/star/duplicate/share/ZIP/trash, Undo toast, and Trash with restore.
 - **Duplicate Finder**: Size pre-pass then SHA-256 hashing on candidates only; groups duplicates by wasted space and can move extras to Trash with Undo.
-- **100% Local & Offline-First**: Files are stored privately in your browser's `IndexedDB`. Export selected or all files as a real `.zip` archive, or export/import a full JSON workspace backup. The service worker precaches only the core app shell (~174 KB gzipped, PDF.js cached on demand), uses navigation preload and network-first for app code, and shows an in-app update prompt plus an offline pill.
+- **100% Local & Offline-First**: Files are stored privately in your browser's `IndexedDB`. Export selected or all files as a real `.zip` archive, or export/import a full JSON workspace backup. The service worker precaches only the core app shell (fonts + modules, PDF.js cached on demand), uses navigation preload and network-first for app code, and shows an in-app update prompt plus an offline pill.
 - **Optional Local Folder Access**: On supported desktop browsers (Chrome / Edge), mount a real local folder directly via the File System Access API.
 - **Clean Workspace**: Starts completely empty — no demo or placeholder files are created. Any sample files from older versions are removed automatically.
-- **Folio Pro (Paid Features)**: Batch rename, workspace insights (storage breakdown and largest files), and premium accent themes. Upgrade entry points are built in and ready to connect to your payment provider.
+- **Free Power Tools**: Batch rename, workspace insights (storage breakdown and largest files), and six accent themes (Ember, Emerald, Violet, Rose, Amber, Graphite) are built in and free for every workspace. There are no accounts, paywalls or billing code.
+- **Warm Paper & Ember Design**: A warm neutral paper canvas, a single accent color, thin frosted glass on floating bars and sheets, full RTL/LTR support, and a polished dark mode. Interactions respect `prefers-reduced-motion`.
+- **Local Typography**: Readex Pro (Arabic + Latin) is bundled as four small WOFF2 subsets (weights 400 and 600) ready for offline use under the SIL Open Font License (`fonts/OFL.txt`).
 - **Static App, Optional Build**: Host directly on GitHub Pages, Netlify, Cloudflare Pages, Vercel, or any static server. No runtime dependencies or CDNs.
-
-## Folio Pro & Billing Setup
-`js/billing-config.js` is intentionally empty for now. When you are ready to connect your bank / payment provider (Stripe Payment Links, Lemon Squeezy, Paddle, etc.):
-
-1. Add your hosted checkout link and optional product ID to `js/billing-config.js`:
-   ```js
-   export const CHECKOUT_URL = 'https://buy.stripe.com/your-payment-link';
-   export const PRO_PRODUCT_ID = 'folio_pro'; // optional
-   ```
-2. After a successful payment, activate the license from your billing success page (or backend):
-   ```js
-   window.FolioPro.activate({ plan: 'lifetime', licenseId: '...' });
-   ```
-   `window.FolioPro.deactivate()` removes the local entitlement, and `window.FolioPro.open()` opens the Pro dialog.
-3. Rebuild the bundle and `folio.html` after editing `js/` or `css/` (see below).
-
-The paywall and UI are fully functional in the browser; production license validation should be handled by your billing backend.
 
 ## Run Locally
 **Option A — zero setup (works from disk):** open `folio.html` in any browser. It is a single self-contained file (CSS + JS inlined), so it also works inside sandboxed previews where servers and ES modules are unavailable. Opening `index.html` directly from disk works too: it automatically falls back to the bundled `js/folio.bundle.js`.
@@ -48,7 +33,7 @@ Then open `http://localhost:8080`.
   ```bash
   node scripts/build.mjs
   ```
-  This bundles and minifies `js/app.js` into `js/folio.bundle.js` (using a local `esbuild` binary) and re-inlines CSS, bundle and icons into `folio.html`. Pass `--no-bundle` to only regenerate `folio.html`, or set `ESBUILD=/path/to/esbuild`. Run the tests with `node --test tests/*.test.mjs`.
+  This bundles and minifies `js/app.js` into `js/folio.bundle.js` (using a local `esbuild` binary) and re-inlines CSS, the four WOFF2 font subsets, icons and the bundle into `folio.html`, so the single-file build stays self-contained and offline. Pass `--no-bundle` to only regenerate `folio.html`, or set `ESBUILD=/path/to/esbuild`. Run the tests with `node --test tests/*.test.mjs`.
 
 ## Install as an App (PWA)
 - **Android (Chrome / Edge)**: Tap **Install as App** in the sidebar (or browser menu → *Install app* / *Add to Home screen*).
@@ -74,5 +59,10 @@ Then open `http://localhost:8080`.
 | `?` | Show keyboard shortcuts help |
 | `Esc` | Close preview/modal/find bar or clear selection |
 
-## Language
+## Language & Appearance
 Arabic is the default UI language with RTL layout. Use the **EN / ع** button in the top bar to switch to English (LTR); the preference is stored in `localStorage` (`folio_lang`) and applied before first paint.
+
+Open **Themes** in the sidebar (or the command palette) to pick one of six accent colors. The light/dark theme is stored under `folio_theme` and the accent under `folio_accent`; older `blue` accent values migrate automatically to the default Ember accent.
+
+## Fonts & License
+Folio bundles Readex Pro subsets in `fonts/` (Arabic and Latin, weights 400 and 600) under the SIL Open Font License 1.1. See `fonts/OFL.txt` for the full license text.

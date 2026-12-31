@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Folio — Quick File Manager</title>
   <meta name="description" content="Fast, offline-first file manager with built-in quick previews, smart search, folders, tags, and drag-and-drop arrangement. Works on phone and computer and installs as an app." />
-  <meta name="theme-color" content="#2F6FED" id="meta-theme-color" />
+  <meta name="theme-color" content="#F5F1E8" id="meta-theme-color" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -14,13 +14,20 @@
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="preload" href="./fonts/readex-pro-arabic-400.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="./fonts/readex-pro-arabic-600.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="./css/styles.css" />
   <script>
-    // Apply saved language direction before first paint to avoid layout flicker
+    // Apply saved language, theme and accent before first paint to avoid flicker
     try {
       var lang = localStorage.getItem('folio_lang') === 'en' ? 'en' : 'ar';
       document.documentElement.lang = lang;
       document.documentElement.dir = lang === 'en' ? 'ltr' : 'rtl';
+      var theme = localStorage.getItem('folio_theme');
+      if (!theme && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) theme = 'dark';
+      if (theme === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+      var accent = localStorage.getItem('folio_accent');
+      if (accent && accent !== 'ember' && accent !== 'blue') document.documentElement.setAttribute('data-accent', accent);
     } catch (e) {}
   </script>
 </head>
@@ -80,13 +87,13 @@
       </nav>
 
       <div class="sidebar-foot">
-        <button class="pro-cta" id="btn-pro" type="button" aria-label="Folio Pro" data-i18n-aria-label="Folio Pro">
-          <span class="pro-cta-ico" data-ico="sparkles"></span>
-          <span class="pro-cta-copy">
-            <strong id="pro-cta-title">Upgrade to Pro</strong>
-            <small id="pro-cta-sub">Batch rename, insights &amp; themes</small>
+        <button class="theme-cta" id="btn-themes" type="button">
+          <span class="theme-cta-ico" data-ico="palette"></span>
+          <span class="theme-cta-copy">
+            <strong data-i18n="Themes">Themes</strong>
+            <small data-i18n="Accent color">Accent color</small>
           </span>
-          <span class="pro-cta-badge" id="pro-cta-badge">PRO</span>
+          <span class="theme-cta-swatch" aria-hidden="true"></span>
         </button>
         <div class="storage-card">
           <div class="storage-top">
