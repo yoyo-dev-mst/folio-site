@@ -1007,6 +1007,48 @@ button.tag-chip.active { background: var(--accent-soft); color: var(--accent-tex
 }
 .pv-pdf-wrap { width: 100%; height: 100%; border-radius: 10px; overflow: hidden; background: var(--surface); border: 1px solid var(--border); }
 .pv-pdf-frame { width: 100%; height: 100%; border: 0; display: block; }
+.pv-pdf-viewer {
+  width: 100%; height: 100%;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 6px;
+}
+.pv-pdf-page-box {
+  position: relative;
+  background: #ffffff;
+  border-radius: 6px;
+  box-shadow: var(--shadow-md);
+  line-height: 0;
+  margin: auto 0;
+  flex-shrink: 0;
+}
+.pv-pdf-page-box canvas { display: block; border-radius: 6px; }
+.pv-pdf-status {
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(255, 255, 255, 0.55);
+  border-radius: 6px;
+}
+.pv-pdf-status.hidden { display: none; }
+.pv-pdf-toolbar { gap: 6px 12px; justify-content: center; }
+.pv-pdf-group { display: inline-flex; align-items: center; gap: 4px; }
+.pv-pdf-toolbar .pill-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.pv-pdf-toolbar .pill-btn { padding: 6px 8px; }
+.pv-pdf-page-ctl { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.pv-pdf-page-input {
+  width: 44px; height: 28px; padding: 0 6px;
+  text-align: center; font-size: 12.5px; font-weight: 600;
+  color: var(--text); background: var(--surface-2);
+  border: 1px solid var(--border); border-radius: 7px;
+  -moz-appearance: textfield;
+}
+.pv-pdf-page-input::-webkit-outer-spin-button,
+.pv-pdf-page-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.pv-pdf-total { white-space: nowrap; }
+.pv-fb-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
 .pv-media-wrap { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
 .pv-media-wrap video { max-width: 100%; max-height: 100%; border-radius: 10px; background: #000; box-shadow: var(--shadow-md); }
 .pv-audio-card {

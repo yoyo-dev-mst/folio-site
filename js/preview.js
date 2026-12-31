@@ -1,5 +1,5 @@
 // Built-in Quick Look Previewer:
-// Images (zoom/rotate/fit), PDF (inline + open/download fallback),
+// Images (zoom/rotate/fit), PDF (PDF.js canvas viewer + open/download fallback),
 // Text/Markdown/Code/JSON/CSV (rendered, table, pretty, line numbers + live edit/save),
 // Audio & Video players (speed controls), Binary metadata inspector w/ SHA-256
 import { icon, fileCategoryIcon } from './icons.js';
@@ -7,6 +7,33 @@ import {
   escapeHtml, formatBytes, formatFullDate, getCategory, getExt,
   isTextEditable, renderMarkdown, parseCSV, sha256Hex, downloadBlob, COLOR_LABELS
 } from './utils.js';
+
+let pdfJsLoadPromise = null;
+function loadPdfJs() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if (pdfJsLoadPromise) return pdfJsLoadPromise;
+  pdfJsLoadPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = new URL('./js/vendor/pdf.min.js', window.location.href).href;
+    script.async = true;
+    script.onload = () => {
+      const lib = window.pdfjsLib;
+      if (!lib) {
+        pdfJsLoadPromise = null;
+        reject(new Error('PDF viewer failed to initialize.'));
+        return;
+      }
+      lib.GlobalWorkerOptions.workerSrc = new URL('./js/vendor/pdf.worker.min.js', window.location.href).href;
+      resolve(lib);
+    };
+    script.onerror = () => {
+      pdfJsLoadPromise = null;
+      reject(new Error('Could not load PDF viewer library.'));
+    };
+    document.head.appendChild(script);
+  });
+  return pdfJsLoadPromise;
+}
 
 function highlightCode(text, ext) {
   // Lightweight safe syntax highlighter (escapes first!)
@@ -54,9 +81,28 @@ export class PreviewController {
     this.isDirty = false;
     this.saving = false;
     this.renderToken = 0;
+    this.pdfDoc = null;
+    this.pdfRenderTask = null;
+    this.pdfPage = 1;
+    this.pdfPageCount = 0;
+    this.pdfZoom = 1;
     this.touchStartX = 0;
     this.touchStartY = 0;
     this.isOpen = false;
+  }
+
+  cleanupPdf() {
+    if (this.pdfRenderTask) {
+      try { this.pdfRenderTask.cancel(); } catch {}
+      this.pdfRenderTask = null;
+    }
+    if (this.pdfDoc) {
+      try { this.pdfDoc.destroy(); } catch {}
+      this.pdfDoc = null;
+    }
+    this.pdfPage = 1;
+    this.pdfPageCount = 0;
+    this.pdfZoom = 1;
   }
 
   open(items, index) {
@@ -79,6 +125,7 @@ export class PreviewController {
     this.isOpen = false;
     this.isDirty = false;
     this.renderToken++;
+    this.cleanupPdf();
     if (this.currentUrl) {
       URL.revokeObjectURL(this.currentUrl);
       this.currentUrl = null;
@@ -179,6 +226,7 @@ export class PreviewController {
     if (!file) return this.close({ skipSave: true });
 
     const token = ++this.renderToken;
+    this.cleanupPdf();
     if (this.currentUrl) {
       URL.revokeObjectURL(this.currentUrl);
       this.currentUrl = null;
@@ -250,10 +298,13 @@ export class PreviewController {
       }
       this.syncSubtitle(file);
       if (this.showInfo) this.updateInspector(file);
-      this.currentUrl = URL.createObjectURL(blob);
+      const previewBlob = (cat === 'pdf' && blob.type !== 'application/pdf')
+        ? new Blob([blob], { type: 'application/pdf' })
+        : blob;
+      this.currentUrl = URL.createObjectURL(previewBlob);
 
       if (cat === 'image') this.renderImage(file, ext);
-      else if (cat === 'pdf') this.renderPdf(file);
+      else if (cat === 'pdf') await this.renderPdf(file, previewBlob, isStale);
       else if (cat === 'video') this.renderVideo();
       else if (cat === 'audio') this.renderAudio(file);
       else if (editable && blob.size <= 3 * 1024 * 1024) {
@@ -311,7 +362,7 @@ export class PreviewController {
         this.touchStartY = e.touches[0].clientY;
       }, { passive: true });
       stage.addEventListener('touchend', (e) => {
-        if (this.textMode === 'edit' || this.zoom > 1.05) return;
+        if (this.textMode === 'edit' || this.zoom > 1.05 || this.pdfZoom > 1.05) return;
         const t = e.changedTouches[0];
         if (!t) return;
         const dx = t.clientX - this.touchStartX;
@@ -369,23 +420,199 @@ export class PreviewController {
     }
   }
 
-  renderPdf(file) {
+  async renderPdf(file, blob, isStale) {
     const stage = this.root.querySelector('#pv-stage');
     const toolbar = this.root.querySelector('#pv-toolbar');
-    stage.innerHTML = `
-      <div class="pv-pdf-wrap">
-        <object data="${this.currentUrl}#view=FitH" type="application/pdf" class="pv-pdf-frame">
-          <iframe src="${this.currentUrl}" class="pv-pdf-frame" title="${escapeHtml(file.name)}"></iframe>
-        </object>
-      </div>
-    `;
+    const openUrl = this.currentUrl;
+
+    const showPdfFallback = (message) => {
+      if (isStale()) return;
+      stage.innerHTML = `
+        <div class="pv-fallback">
+          <div class="pv-fb-icon cat-pdf">${fileCategoryIcon('pdf', 48)}</div>
+          <h3>${escapeHtml(file.name)}</h3>
+          <p>${escapeHtml(message)}</p>
+          <div class="pv-fb-meta">${formatBytes(file.size)} · application/pdf</div>
+          <div class="pv-fb-actions">
+            <a class="btn primary" href="${openUrl}" target="_blank" rel="noopener noreferrer">${icon('external', 16)} Open full PDF</a>
+            <button class="btn ghost" id="pv-pdf-fb-dl">${icon('download', 16)} Download</button>
+          </div>
+        </div>
+      `;
+      stage.querySelector('#pv-pdf-fb-dl').onclick = () => downloadBlob(this.currentBlob || blob, file.name);
+      toolbar.className = 'pv-toolbar has-controls';
+      toolbar.innerHTML = `
+        <a class="pill-btn primary-soft" href="${openUrl}" target="_blank" rel="noopener noreferrer">${icon('external', 16)}<span>Open</span></a>
+        <button class="pill-btn" data-t="dl">${icon('download', 16)}<span>Download</span></button>
+      `;
+      toolbar.querySelector('[data-t="dl"]').onclick = () => downloadBlob(this.currentBlob || blob, file.name);
+    };
+
+    stage.innerHTML = `<div class="pv-loading"><div class="spinner"></div><span>Loading PDF…</span></div>`;
     toolbar.className = 'pv-toolbar has-controls';
     toolbar.innerHTML = `
       <span class="pv-hint">PDF preview</span>
-      <a class="pill-btn primary-soft" href="${this.currentUrl}" target="_blank" rel="noopener noreferrer">${icon('external', 16)}<span>Open full PDF</span></a>
+      <a class="pill-btn primary-soft" href="${openUrl}" target="_blank" rel="noopener noreferrer">${icon('external', 16)}<span>Open</span></a>
       <button class="pill-btn" data-t="dl">${icon('download', 16)}<span>Download</span></button>
     `;
-    toolbar.querySelector('[data-t="dl"]').onclick = () => downloadBlob(this.currentBlob, file.name);
+    toolbar.querySelector('[data-t="dl"]').onclick = () => downloadBlob(this.currentBlob || blob, file.name);
+
+    let pdfDoc;
+    try {
+      const pdfjsLib = await loadPdfJs();
+      if (isStale()) return;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      if (isStale()) return;
+      const loadingTask = pdfjsLib.getDocument({ data: bytes });
+      pdfDoc = await loadingTask.promise;
+    } catch (err) {
+      if (err?.name === 'PasswordException') {
+        showPdfFallback('This PDF is password-protected. Open or download it to view.');
+      } else {
+        showPdfFallback(err?.message || 'Could not render this PDF inline.');
+      }
+      return;
+    }
+
+    if (isStale()) {
+      try { pdfDoc.destroy(); } catch {}
+      return;
+    }
+
+    this.pdfDoc = pdfDoc;
+    this.pdfPage = 1;
+    this.pdfPageCount = pdfDoc.numPages;
+    this.pdfZoom = 1;
+
+    stage.innerHTML = `
+      <div class="pv-pdf-viewer" id="pv-pdf-viewer">
+        <div class="pv-pdf-page-box" id="pv-pdf-page-box">
+          <canvas id="pv-pdf-canvas"></canvas>
+          <div class="pv-pdf-status hidden" id="pv-pdf-status"><div class="spinner"></div></div>
+        </div>
+      </div>
+    `;
+
+    const viewer = stage.querySelector('#pv-pdf-viewer');
+    const canvas = stage.querySelector('#pv-pdf-canvas');
+    const statusEl = stage.querySelector('#pv-pdf-status');
+    const ctx = canvas.getContext('2d', { alpha: false });
+
+    toolbar.className = 'pv-toolbar has-controls pv-pdf-toolbar';
+    toolbar.innerHTML = `
+      <div class="pv-pdf-group">
+        <button class="pill-btn" data-t="prev" title="Previous page" ${this.pdfPageCount <= 1 ? 'disabled' : ''}>${icon('chevronLeft', 16)}</button>
+        <span class="pv-pdf-page-ctl">
+          <input type="number" min="1" max="${this.pdfPageCount}" value="1" class="pv-pdf-page-input" id="pv-pdf-page-input" aria-label="Page number" />
+          <span class="pv-pdf-total">/ ${this.pdfPageCount}</span>
+        </span>
+        <button class="pill-btn" data-t="next" title="Next page" ${this.pdfPageCount <= 1 ? 'disabled' : ''}>${icon('chevronRight', 16)}</button>
+      </div>
+      <div class="pv-pdf-group">
+        <button class="pill-btn" data-t="out" title="Zoom out">${icon('zoomOut', 16)}</button>
+        <span class="pv-zoom-label" id="pv-pdf-zoom-label">100%</span>
+        <button class="pill-btn" data-t="in" title="Zoom in">${icon('zoomIn', 16)}</button>
+        <button class="pill-btn hide-xs" data-t="fit" title="Fit width">${icon('maximize', 15)}<span>Fit</span></button>
+      </div>
+      <div class="pv-pdf-group">
+        <a class="pill-btn primary-soft" href="${openUrl}" target="_blank" rel="noopener noreferrer" title="Open full PDF">${icon('external', 16)}<span class="hide-xs">Open</span></a>
+        <button class="pill-btn" data-t="dl" title="Download">${icon('download', 16)}<span class="hide-xs">Download</span></button>
+      </div>
+    `;
+
+    const prevBtn = toolbar.querySelector('[data-t="prev"]');
+    const nextBtn = toolbar.querySelector('[data-t="next"]');
+    const pageInput = toolbar.querySelector('#pv-pdf-page-input');
+    const zoomLabel = toolbar.querySelector('#pv-pdf-zoom-label');
+
+    const syncControls = () => {
+      prevBtn.disabled = this.pdfPage <= 1;
+      nextBtn.disabled = this.pdfPage >= this.pdfPageCount;
+      pageInput.value = String(this.pdfPage);
+      zoomLabel.textContent = `${Math.round(this.pdfZoom * 100)}%`;
+    };
+
+    const renderPage = async (pageNum, resetScroll = false) => {
+      if (isStale() || !this.pdfDoc) return;
+      this.pdfPage = Math.max(1, Math.min(this.pdfPageCount, pageNum));
+      syncControls();
+
+      if (this.pdfRenderTask) {
+        try { this.pdfRenderTask.cancel(); } catch {}
+        this.pdfRenderTask = null;
+      }
+      statusEl.classList.remove('hidden');
+
+      try {
+        const page = await this.pdfDoc.getPage(this.pdfPage);
+        if (isStale() || !this.pdfDoc) return;
+
+        const baseVp = page.getViewport({ scale: 1 });
+        const availW = Math.max(240, viewer.clientWidth - 20);
+        const fitScale = Math.min(2.2, availW / baseVp.width);
+        const cssScale = fitScale * this.pdfZoom;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const viewport = page.getViewport({ scale: cssScale });
+        const renderViewport = page.getViewport({ scale: cssScale * dpr });
+
+        // Cap canvas dimensions for mobile WebView stability
+        const maxSide = 4096;
+        const cap = Math.min(1, maxSide / Math.max(renderViewport.width, renderViewport.height));
+        const targetVp = cap < 1 ? page.getViewport({ scale: cssScale * dpr * cap }) : renderViewport;
+
+        canvas.width = Math.max(1, Math.floor(targetVp.width));
+        canvas.height = Math.max(1, Math.floor(targetVp.height));
+        canvas.style.width = `${Math.floor(viewport.width)}px`;
+        canvas.style.height = `${Math.floor(viewport.height)}px`;
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        const task = page.render({ canvasContext: ctx, viewport: targetVp });
+        this.pdfRenderTask = task;
+        await task.promise;
+        if (this.pdfRenderTask === task) this.pdfRenderTask = null;
+        if (resetScroll) {
+          viewer.scrollTop = 0;
+          viewer.scrollLeft = 0;
+        }
+      } catch (err) {
+        if (err?.name === 'RenderingCancelledException') return;
+        showPdfFallback(err?.message || 'Could not render this PDF page.');
+      } finally {
+        statusEl.classList.add('hidden');
+      }
+    };
+
+    prevBtn.onclick = () => renderPage(this.pdfPage - 1, true);
+    nextBtn.onclick = () => renderPage(this.pdfPage + 1, true);
+    pageInput.addEventListener('change', () => {
+      const n = parseInt(pageInput.value, 10);
+      if (Number.isFinite(n)) renderPage(n, true);
+      else syncControls();
+    });
+    pageInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        pageInput.blur();
+      }
+    });
+    toolbar.querySelector('[data-t="out"]').onclick = () => {
+      this.pdfZoom = Math.max(0.5, Math.round((this.pdfZoom - 0.25) * 100) / 100);
+      renderPage(this.pdfPage);
+    };
+    toolbar.querySelector('[data-t="in"]').onclick = () => {
+      this.pdfZoom = Math.min(3.5, Math.round((this.pdfZoom + 0.25) * 100) / 100);
+      renderPage(this.pdfPage);
+    };
+    const fitBtn = toolbar.querySelector('[data-t="fit"]');
+    if (fitBtn) fitBtn.onclick = () => {
+      this.pdfZoom = 1;
+      renderPage(this.pdfPage, true);
+    };
+    toolbar.querySelector('[data-t="dl"]').onclick = () => downloadBlob(this.currentBlob || blob, file.name);
+
+    await renderPage(1, true);
   }
 
   bindSpeedControls(mediaEl, toolbar) {

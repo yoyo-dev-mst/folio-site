@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'folio-shell-';
-const CACHE_NAME = `${CACHE_PREFIX}v4`;
+const CACHE_NAME = `${CACHE_PREFIX}v5`;
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -13,6 +13,8 @@ const SHELL_ASSETS = [
   './js/preview.js',
   './js/pro.js',
   './js/utils.js',
+  './js/vendor/pdf.min.js',
+  './js/vendor/pdf.worker.min.js',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',
