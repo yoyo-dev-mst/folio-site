@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="ar" dir="rtl" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -15,64 +15,72 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="./css/styles.css" />
+  <script>
+    // Apply saved language direction before first paint to avoid layout flicker
+    try {
+      var lang = localStorage.getItem('folio_lang') === 'en' ? 'en' : 'ar';
+      document.documentElement.lang = lang;
+      document.documentElement.dir = lang === 'en' ? 'ltr' : 'rtl';
+    } catch (e) {}
+  </script>
 </head>
 <body>
-  <a class="skip-link" href="#canvas">Skip to files</a>
+  <a class="skip-link" href="#canvas" data-i18n="Skip to files">Skip to files</a>
   <div class="app-shell" id="app-shell">
     <!-- Sidebar / Mobile Drawer -->
     <div class="drawer-backdrop" id="drawer-backdrop"></div>
-    <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
+    <aside class="sidebar" id="sidebar" aria-label="Workspace navigation" data-i18n-aria-label="Workspace navigation">
       <div class="sidebar-head">
-        <button class="brand" id="brand-home" title="Go to All Files">
+        <button class="brand" id="brand-home" title="Go to All Files" data-i18n-title="Go to All Files">
           <img src="./icons/icon.svg" alt="" class="brand-icon" />
           <div class="brand-text">
             <span class="brand-name">Folio</span>
-            <span class="brand-sub" id="workspace-badge">Local Workspace</span>
+            <span class="brand-sub" id="workspace-badge" data-i18n="Offline Workspace">Offline Workspace</span>
           </div>
         </button>
-        <button class="icon-btn show-mobile" id="close-drawer-btn" aria-label="Close menu"></button>
+        <button class="icon-btn show-mobile" id="close-drawer-btn" aria-label="Close menu" data-i18n-aria-label="Close menu"></button>
       </div>
 
       <div class="sidebar-cta-wrap">
         <button class="btn primary full" id="btn-sidebar-new">
           <span class="btn-ico" data-ico="plus"></span>
-          <span>Add / Upload</span>
+          <span data-i18n="Add / Upload">Add / Upload</span>
         </button>
       </div>
 
       <nav class="sidebar-scroll" id="sidebar-nav">
         <section class="nav-section">
-          <div class="nav-label">Library</div>
+          <div class="nav-label" data-i18n="Library">Library</div>
           <ul class="nav-list" id="nav-views"></ul>
         </section>
 
         <section class="nav-section">
           <div class="nav-label-row">
-            <span class="nav-label">Folders</span>
-            <button class="mini-icon-btn" id="btn-new-folder-side" title="New folder"></button>
+            <span class="nav-label" data-i18n="Folders">Folders</span>
+            <button class="mini-icon-btn" id="btn-new-folder-side" title="New folder" data-i18n-title="New folder"></button>
           </div>
           <ul class="nav-list" id="nav-folders"></ul>
         </section>
 
         <section class="nav-section">
-          <div class="nav-label">Types</div>
+          <div class="nav-label" data-i18n="Types">Types</div>
           <div class="type-grid" id="nav-types"></div>
         </section>
 
         <section class="nav-section" id="nav-tags-section">
-          <div class="nav-label">Tags &amp; Labels</div>
+          <div class="nav-label" data-i18n="Tags &amp; Labels">Tags &amp; Labels</div>
           <div class="color-dot-row" id="nav-colors"></div>
           <div class="tag-cloud" id="nav-tags"></div>
         </section>
 
         <section class="nav-section">
-          <div class="nav-label">Tools</div>
+          <div class="nav-label" data-i18n="Tools">Tools</div>
           <ul class="nav-list" id="nav-tools"></ul>
         </section>
       </nav>
 
       <div class="sidebar-foot">
-        <button class="pro-cta" id="btn-pro" type="button" aria-label="Folio Pro">
+        <button class="pro-cta" id="btn-pro" type="button" aria-label="Folio Pro" data-i18n-aria-label="Folio Pro">
           <span class="pro-cta-ico" data-ico="sparkles"></span>
           <span class="pro-cta-copy">
             <strong id="pro-cta-title">Upgrade to Pro</strong>
@@ -82,7 +90,7 @@
         </button>
         <div class="storage-card">
           <div class="storage-top">
-            <span id="storage-label">Storage</span>
+            <span id="storage-label" data-i18n="Storage">Storage</span>
             <span id="storage-val">0 B</span>
           </div>
           <div class="storage-bar"><div class="storage-fill" id="storage-fill"></div></div>
@@ -90,8 +98,8 @@
         <button class="install-banner" id="btn-install-app">
           <span class="install-ico" data-ico="smartphone"></span>
           <span class="install-copy">
-            <strong>Install as App</strong>
-            <small>Works offline on phone &amp; PC</small>
+            <strong data-i18n="Install as App">Install as App</strong>
+            <small data-i18n="Works offline on phone &amp; PC">Works offline on phone &amp; PC</small>
           </span>
         </button>
       </div>
@@ -102,8 +110,8 @@
       <!-- Top Bar -->
       <header class="topbar">
         <div class="topbar-left">
-          <button class="icon-btn show-mobile" id="btn-open-drawer" aria-label="Open menu"></button>
-          <div class="breadcrumbs" id="breadcrumbs" aria-label="Current location"></div>
+          <button class="icon-btn show-mobile" id="btn-open-drawer" aria-label="Open menu" data-i18n-aria-label="Open menu"></button>
+          <div class="breadcrumbs" id="breadcrumbs" aria-label="Current location" data-i18n-aria-label="Current location"></div>
         </div>
 
         <div class="search-wrap" id="search-wrap">
@@ -111,22 +119,24 @@
           <input
             type="search"
             id="search-input"
-            placeholder="Search files, tags, or text inside docs…"
+            placeholder="Search files, tags, or text inside docs…" data-i18n-placeholder="Search files, tags, or text inside docs…"
             autocomplete="off"
-            aria-label="Search files"
+            aria-label="Search files" data-i18n-aria-label="Search files"
           />
-          <button class="search-clear hidden" id="search-clear" aria-label="Clear search"></button>
+          <button class="search-clear hidden" id="search-clear" aria-label="Clear search" data-i18n-aria-label="Clear search"></button>
           <kbd class="search-kbd hide-mobile">/</kbd>
         </div>
 
         <div class="topbar-right">
-          <button class="icon-btn hide-mobile" id="btn-cmd-palette" title="Command Palette (Ctrl+K)"></button>
-          <button class="icon-btn" id="btn-theme-toggle" title="Switch light / dark theme"></button>
+          <button class="icon-btn hide-mobile" id="btn-cmd-palette" title="Command Palette (Ctrl+K)" data-i18n-title="Command Palette (Ctrl+K)"></button>
+          <button class="icon-btn lang-btn" id="btn-lang-toggle" title="Switch language" aria-label="Switch language">EN</button>
+          <button class="icon-btn" id="btn-theme-toggle" title="Switch light / dark theme" data-i18n-title="Switch light / dark theme"></button>
           <button class="btn primary sm hide-mobile" id="btn-top-upload">
             <span class="btn-ico" data-ico="upload"></span>
-            <span>Upload</span>
+            <span data-i18n="Upload">Upload</span>
           </button>
-          <button class="icon-btn show-mobile" id="btn-mobile-add" aria-label="Add files"></button>
+          <button class="icon-btn show-mobile" id="btn-mobile-add" aria-label="Add files" data-i18n-aria-label="Add files"></button>
+          <span class="net-pill hidden" id="net-pill">Offline</span>
         </div>
       </header>
 
@@ -137,8 +147,8 @@
           <span id="local-banner-text">Mounted local folder</span>
         </div>
         <div class="local-banner-actions">
-          <button class="btn ghost sm" id="btn-import-local">Copy all to workspace</button>
-          <button class="btn ghost sm" id="btn-unmount-local">Disconnect</button>
+          <button class="btn ghost sm" id="btn-import-local" data-i18n="Copy all to workspace">Copy all to workspace</button>
+          <button class="btn ghost sm" id="btn-unmount-local" data-i18n="Disconnect">Disconnect</button>
         </div>
       </div>
 
@@ -147,24 +157,24 @@
         <div class="filter-pills" id="filter-pills"></div>
         <div class="control-actions">
           <span class="item-count" id="item-count">0 items</span>
-          <label class="select-wrap" title="Sort & arrange">
+          <label class="select-wrap" title="Sort & arrange" data-i18n-title="Sort & arrange">
             <span id="sort-ico"></span>
-            <select id="sort-select" aria-label="Sort files">
-              <option value="manual">Manual order</option>
-              <option value="updated-desc">Newest first</option>
-              <option value="updated-asc">Oldest first</option>
-              <option value="name-asc">Name (A → Z)</option>
-              <option value="name-desc">Name (Z → A)</option>
-              <option value="size-desc">Largest first</option>
-              <option value="size-asc">Smallest first</option>
-              <option value="type-asc">File type</option>
+            <select id="sort-select" aria-label="Sort files" data-i18n-aria-label="Sort files">
+              <option value="manual" data-i18n="Manual order">Manual order</option>
+              <option value="updated-desc" data-i18n="Newest first">Newest first</option>
+              <option value="updated-asc" data-i18n="Oldest first">Oldest first</option>
+              <option value="name-asc" data-i18n="Name (A → Z)">Name (A → Z)</option>
+              <option value="name-desc" data-i18n="Name (Z → A)">Name (Z → A)</option>
+              <option value="size-desc" data-i18n="Largest first">Largest first</option>
+              <option value="size-asc" data-i18n="Smallest first">Smallest first</option>
+              <option value="type-asc" data-i18n="File type">File type</option>
             </select>
           </label>
-          <div class="segmented" role="group" aria-label="View layout">
-            <button class="seg-btn" data-view-mode="grid" id="btn-view-grid" title="Grid view"></button>
-            <button class="seg-btn" data-view-mode="list" id="btn-view-list" title="List view"></button>
+          <div class="segmented" role="group" aria-label="View layout" data-i18n-aria-label="View layout">
+            <button class="seg-btn" data-view-mode="grid" id="btn-view-grid" title="Grid view" data-i18n-title="Grid view"></button>
+            <button class="seg-btn" data-view-mode="list" id="btn-view-list" title="List view" data-i18n-title="List view"></button>
           </div>
-          <button class="icon-btn sm" id="btn-select-mode" title="Select multiple files"></button>
+          <button class="icon-btn sm" id="btn-select-mode" title="Select multiple files" data-i18n-title="Select multiple files"></button>
         </div>
       </div>
 
@@ -174,13 +184,13 @@
       </main>
 
       <!-- Floating Bulk Action Bar -->
-      <div class="bulk-bar hidden" id="bulk-bar" role="toolbar" aria-label="Bulk actions">
-        <div class="bulk-count"><strong id="bulk-count-num">0</strong> selected</div>
+      <div class="bulk-bar hidden" id="bulk-bar" role="toolbar" aria-label="Bulk actions" data-i18n-aria-label="Bulk actions">
+        <div class="bulk-count"><strong id="bulk-count-num">0</strong> <span data-i18n="selected">selected</span></div>
         <div class="bulk-btns" id="bulk-btns"></div>
       </div>
 
       <!-- Mobile Bottom Navigation -->
-      <nav class="bottom-nav show-mobile" id="bottom-nav" aria-label="Quick navigation"></nav>
+      <nav class="bottom-nav show-mobile" id="bottom-nav" aria-label="Quick navigation" data-i18n-aria-label="Quick navigation"></nav>
     </div>
   </div>
 
@@ -188,8 +198,8 @@
   <div class="drop-overlay hidden" id="drop-overlay">
     <div class="drop-card">
       <div class="drop-ico" id="drop-ico"></div>
-      <h2>Drop files to add to Folio</h2>
-      <p id="drop-target-label">They will be saved locally and ready to preview immediately.</p>
+      <h2 data-i18n="Drop files to add to Folio">Drop files to add to Folio</h2>
+      <p id="drop-target-label" data-i18n="They will be saved locally and ready to preview immediately.">They will be saved locally and ready to preview immediately.</p>
     </div>
   </div>
 
@@ -224,12 +234,6 @@
         s.src = './js/folio.bundle.js';
       }
       document.body.appendChild(s);
-      // Register the service worker only on web origins where PWA install is supported.
-      if (http && 'serviceWorker' in navigator) {
-        window.addEventListener('load', function () {
-          navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(function () {});
-        });
-      }
     })();
   </script>
 </body>

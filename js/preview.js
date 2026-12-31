@@ -7,6 +7,7 @@ import {
   escapeHtml, formatBytes, formatFullDate, getCategory, getExt,
   isTextEditable, renderMarkdown, parseCSV, sha256Hex, downloadBlob, COLOR_LABELS
 } from './utils.js';
+import { t } from './i18n.js';
 
 let pdfJsLoadPromise = null;
 function loadPdfJs() {
@@ -89,6 +90,142 @@ export class PreviewController {
     this.touchStartX = 0;
     this.touchStartY = 0;
     this.isOpen = false;
+    this.panX = 0;
+    this.panY = 0;
+    this.findOpen = false;
+    this.findQuery = '';
+    this.findMatches = [];
+    this.findIndex = 0;
+  }
+
+  // ---------- In-document find (text/code/markdown/table) ----------
+  openFind() {
+    const shell = this.root.querySelector('.pv-shell');
+    const stage = this.root.querySelector('#pv-stage');
+    if (!shell || !stage) return;
+    let bar = shell.querySelector('.pv-find-bar');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'pv-find-bar';
+      bar.innerHTML = `
+        <input type="search" id="pv-find-input" placeholder="${t('Find in document…')}" autocomplete="off" />
+        <span class="pv-find-count" id="pv-find-count">0 / 0</span>
+        <button class="mini-icon-btn" id="pv-find-prev" title="${t('Previous match')}">${icon('arrowUp', 14)}</button>
+        <button class="mini-icon-btn" id="pv-find-next" title="${t('Next match')}">${icon('arrowDown', 14)}</button>
+        <button class="mini-icon-btn" id="pv-find-close" title="${t('Close')}">${icon('x', 14)}</button>
+      `;
+      shell.appendChild(bar);
+      const input = bar.querySelector('#pv-find-input');
+      input.addEventListener('input', () => {
+        this.findQuery = input.value;
+        this.applyFind(input.value);
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); this.gotoFind(e.shiftKey ? -1 : 1); }
+        else if (e.key === 'Escape') { e.preventDefault(); this.closeFind(); }
+      });
+      bar.querySelector('#pv-find-prev').onclick = () => this.gotoFind(-1);
+      bar.querySelector('#pv-find-next').onclick = () => this.gotoFind(1);
+      bar.querySelector('#pv-find-close').onclick = () => this.closeFind();
+    }
+    this.findOpen = true;
+    const input = bar.querySelector('#pv-find-input');
+    input.value = this.findQuery;
+    input.focus();
+    input.select();
+    if (this.findQuery) this.applyFind(this.findQuery);
+  }
+
+  clearFindMarks() {
+    const stage = this.root.querySelector('#pv-stage');
+    if (!stage) return;
+    stage.querySelectorAll('mark.pv-hit').forEach((mark) => {
+      const parent = mark.parentNode;
+      const text = document.createTextNode(mark.textContent || '');
+      mark.replaceWith(text);
+      parent?.normalize?.();
+    });
+    this.findMatches = [];
+    this.findIndex = 0;
+  }
+
+  applyFind(query) {
+    this.clearFindMarks();
+    const stage = this.root.querySelector('#pv-stage');
+    const countEl = this.root.querySelector('#pv-find-count');
+    const q = String(query || '').trim();
+    if (!stage || !q) {
+      if (countEl) countEl.textContent = '0 / 0';
+      return;
+    }
+    const surface = stage.querySelector('.pv-markdown, .pv-table, .pv-code code, .pv-doc-surface');
+    if (!surface) return;
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(escaped, 'gi');
+    const walker = document.createTreeWalker(surface, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        if (parent.closest('.pv-gutter, script, style, mark.pv-hit')) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    const targets = [];
+    let node;
+    while ((node = walker.nextNode())) {
+      if (re.test(node.nodeValue)) targets.push(node);
+      re.lastIndex = 0;
+    }
+    const marks = [];
+    for (const textNode of targets) {
+      const text = textNode.nodeValue;
+      const frag = document.createDocumentFragment();
+      let last = 0;
+      let m;
+      re.lastIndex = 0;
+      while ((m = re.exec(text))) {
+        if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+        const mark = document.createElement('mark');
+        mark.className = 'pv-hit';
+        mark.textContent = m[0];
+        frag.appendChild(mark);
+        marks.push(mark);
+        last = m.index + m[0].length;
+        if (!m[0].length) re.lastIndex++;
+      }
+      if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+      textNode.replaceWith(frag);
+    }
+    this.findMatches = marks;
+    this.findIndex = marks.length ? 0 : -1;
+    if (marks.length) this.markCurrentFind(false);
+    if (countEl) countEl.textContent = marks.length ? `1 / ${marks.length}` : '0 / 0';
+  }
+
+  markCurrentFind(scroll = true) {
+    const countEl = this.root.querySelector('#pv-find-count');
+    this.findMatches.forEach((m, i) => m.classList.toggle('current', i === this.findIndex));
+    if (countEl) countEl.textContent = this.findMatches.length ? `${this.findIndex + 1} / ${this.findMatches.length}` : '0 / 0';
+    if (scroll && this.findIndex >= 0) {
+      this.findMatches[this.findIndex]?.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
+    }
+  }
+
+  gotoFind(delta) {
+    if (!this.findMatches.length) return;
+    this.findIndex = (this.findIndex + delta + this.findMatches.length) % this.findMatches.length;
+    this.markCurrentFind(true);
+  }
+
+  closeFind() {
+    const bar = this.root.querySelector('.pv-find-bar');
+    bar?.remove();
+    this.findOpen = false;
+    this.findMatches = [];
+    this.findIndex = 0;
+    this.clearFindMarks();
+    this.root.querySelector('#pv-stage')?.focus?.();
   }
 
   cleanupPdf() {
@@ -124,6 +261,9 @@ export class PreviewController {
     }
     this.isOpen = false;
     this.isDirty = false;
+    this.findOpen = false;
+    this.findQuery = '';
+    this.findMatches = [];
     this.renderToken++;
     this.cleanupPdf();
     if (this.currentUrl) {
@@ -237,6 +377,11 @@ export class PreviewController {
     this.isDirty = false;
     this.zoom = 1;
     this.rotation = 0;
+    this.panX = 0;
+    this.panY = 0;
+    this.findOpen = false;
+    this.findMatches = [];
+    this.findIndex = 0;
     const cat = getCategory(file.mime, file.name);
     const ext = getExt(file.name);
     const editable = isTextEditable(file.mime, file.name);
@@ -261,8 +406,9 @@ export class PreviewController {
             <button class="icon-btn ${file.starred ? 'active-star' : ''}" data-pv-action="star" title="${file.starred ? 'Unstar' : 'Star'}">${icon('star', 18)}</button>
             <button class="icon-btn hide-xs" data-pv-action="tags" title="Tags & label">${icon('tag', 18)}</button>
             <button class="icon-btn hide-xs" data-pv-action="rename" title="Rename">${icon('edit', 18)}</button>
-            <button class="icon-btn" data-pv-action="download" title="Download">${icon('download', 18)}</button>
-            <button class="icon-btn ${this.showInfo ? 'is-active' : ''}" data-pv-action="info" title="File details">${icon('info', 18)}</button>
+            <button class="icon-btn" data-pv-action="share" title="${t('Share')}">${icon('share', 18)}</button>
+            <button class="icon-btn" data-pv-action="download" title="${t('Download')}">${icon('download', 18)}</button>
+            <button class="icon-btn ${this.showInfo ? 'is-active' : ''}" data-pv-action="info" title="${t('File details')}">${icon('info', 18)}</button>
             <button class="icon-btn danger-hover hide-xs" data-pv-action="delete" title="${file.trashed ? 'Delete forever' : 'Move to trash'}">${icon('trash', 18)}</button>
             <span class="pv-divider"></span>
             <button class="icon-btn" data-pv-action="close" title="Close (Esc)">${icon('x', 20)}</button>
@@ -342,6 +488,8 @@ export class PreviewController {
           this.isDirty = false; // don't auto-save edits onto a file being deleted
           this.cb.onDelete?.(file);
           this.close({ skipSave: true });
+        } else if (act === 'share') {
+          this.cb.onShare?.(file);
         } else if (act === 'download') {
           if (this.currentBlob && this.items[this.index]?.id === file.id) downloadBlob(this.currentBlob, file.name);
         } else if (act === 'info') {
@@ -386,10 +534,34 @@ export class PreviewController {
     `;
     const img = stage.querySelector('#pv-img');
     const apply = () => {
-      img.style.transform = `scale(${this.zoom}) rotate(${this.rotation}deg)`;
+      const pan = this.zoom > 1 ? ` translate(${this.panX}px, ${this.panY}px)` : '';
+      img.style.transform = `${pan} scale(${this.zoom}) rotate(${this.rotation}deg)`;
+      img.classList.toggle('pv-pannable', this.zoom > 1);
       const zEl = toolbar.querySelector('.pv-zoom-label');
       if (zEl) zEl.textContent = `${Math.round(this.zoom * 100)}%`;
     };
+    // Drag to pan when zoomed in
+    let panning = null;
+    img.addEventListener('pointerdown', (e) => {
+      if (this.zoom <= 1) return;
+      e.preventDefault();
+      panning = { x: e.clientX, y: e.clientY, panX: this.panX, panY: this.panY, id: e.pointerId };
+      img.setPointerCapture?.(e.pointerId);
+      img.classList.add('pv-panning');
+    });
+    img.addEventListener('pointermove', (e) => {
+      if (!panning) return;
+      this.panX = panning.panX + (e.clientX - panning.x);
+      this.panY = panning.panY + (e.clientY - panning.y);
+      apply();
+    });
+    const endPan = () => {
+      if (!panning) return;
+      panning = null;
+      img.classList.remove('pv-panning');
+    };
+    img.addEventListener('pointerup', endPan);
+    img.addEventListener('pointercancel', endPan);
     toolbar.className = 'pv-toolbar has-controls';
     toolbar.innerHTML = `
       <button class="pill-btn" data-t="out" title="Zoom out">${icon('zoomOut', 16)}</button>
@@ -401,7 +573,7 @@ export class PreviewController {
     `;
     toolbar.querySelector('[data-t="out"]').onclick = () => { this.zoom = Math.max(0.25, this.zoom - 0.25); apply(); };
     toolbar.querySelector('[data-t="in"]').onclick = () => { this.zoom = Math.min(5, this.zoom + 0.25); apply(); };
-    toolbar.querySelector('[data-t="fit"]').onclick = () => { this.zoom = 1; this.rotation = 0; apply(); };
+    toolbar.querySelector('[data-t="fit"]').onclick = () => { this.zoom = 1; this.rotation = 0; this.panX = 0; this.panY = 0; apply(); };
     toolbar.querySelector('[data-t="rotate"]').onclick = () => { this.rotation = (this.rotation + 90) % 360; apply(); };
     img.ondblclick = () => { this.zoom = this.zoom > 1 ? 1 : 2; apply(); };
     stage.addEventListener('wheel', (e) => {
@@ -711,12 +883,21 @@ export class PreviewController {
       buttons.push(`<button class="pill-btn ${this.textMode === 'edit' ? 'is-active' : ''}" data-mode="edit">${icon('edit', 15)}<span>Edit</span></button>`);
     }
     buttons.push(`<button class="pill-btn" data-act="copy">${icon('copy', 15)}<span>Copy</span></button>`);
+    if (this.textMode !== 'edit') {
+      buttons.push(`<button class="pill-btn" data-act="find" title="${t('Find in document')} (Ctrl+F)">${icon('search', 15)}<span>${t('Find')}</span></button>`);
+    }
     if (this.textMode === 'edit' || this.isDirty) {
       buttons.push(`<button class="pill-btn primary-solid" data-act="save">${icon('save', 15)}<span>Save</span></button>`);
     }
 
     toolbar.className = 'pv-toolbar has-controls';
     toolbar.innerHTML = buttons.join('');
+
+    const findBtn = toolbar.querySelector('[data-act="find"]');
+    if (findBtn) findBtn.onclick = () => this.openFind();
+    if (this.findOpen && this.textMode !== 'edit') {
+      requestAnimationFrame(() => this.openFind());
+    }
 
     toolbar.querySelectorAll('[data-mode]').forEach((btn) => {
       btn.onclick = () => {

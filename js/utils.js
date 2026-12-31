@@ -1,4 +1,5 @@
 // Shared helpers: escaping, formatting, MIME detection, color tags, minimal ZIP builder
+import { t, getLocale } from './i18n.js';
 
 export const COLOR_LABELS = [
   { id: 'red', name: 'Red', hex: '#EF4444' },
@@ -95,20 +96,20 @@ export function formatRelativeDate(ts) {
   if (!ts) return '';
   const diff = Date.now() - ts;
   const sec = Math.floor(diff / 1000);
-  if (sec < 45) return 'Just now';
+  if (sec < 45) return t('Just now');
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m ago`;
+  if (min < 60) return t('{n}m ago', { n: min });
   const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h ago`;
+  if (hr < 24) return t('{n}h ago', { n: hr });
   const day = Math.floor(hr / 24);
-  if (day === 1) return 'Yesterday';
-  if (day < 7) return `${day}d ago`;
-  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: new Date(ts).getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined });
+  if (day === 1) return t('Yesterday');
+  if (day < 7) return t('{n}d ago', { n: day });
+  return new Date(ts).toLocaleDateString(getLocale(), { month: 'short', day: 'numeric', year: new Date(ts).getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined });
 }
 
 export function formatFullDate(ts) {
   if (!ts) return '—';
-  return new Date(ts).toLocaleString(undefined, {
+  return new Date(ts).toLocaleString(getLocale(), {
     year: 'numeric', month: 'short', day: 'numeric',
     hour: '2-digit', minute: '2-digit'
   });

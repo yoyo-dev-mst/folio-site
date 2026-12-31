@@ -1,5 +1,6 @@
 const CACHE_PREFIX = 'folio-shell-';
-const CACHE_NAME = `${CACHE_PREFIX}v5`;
+const CACHE_NAME = `${CACHE_PREFIX}v6`;
+// Core shell only: PDF.js vendor files (~1.4 MB) are cached on first use instead.
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -8,13 +9,16 @@ const SHELL_ASSETS = [
   './js/app.js',
   './js/billing-config.js',
   './js/db.js',
+  './js/duplicates.js',
   './js/fs-bridge.js',
+  './js/i18n.js',
   './js/icons.js',
   './js/preview.js',
   './js/pro.js',
+  './js/pwa.js',
+  './js/search.js',
+  './js/thumbs.js',
   './js/utils.js',
-  './js/vendor/pdf.min.js',
-  './js/vendor/pdf.worker.min.js',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -25,67 +29,79 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
       .then((cache) => cache.addAll(SHELL_ASSETS))
-      .then(() => self.skipWaiting())
   );
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(
-        keys
-          .filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME)
-          .map((k) => caches.delete(k))
-      ))
-      .then(() => self.clients.claim())
-  );
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(
+      keys
+        .filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME)
+        .map((k) => caches.delete(k))
+    );
+    if (self.registration.navigationPreload) {
+      try { await self.registration.navigationPreload.enable(); } catch {}
+    }
+    await self.clients.claim();
+  })());
 });
 
-// Code & HTML are fetched network-first so updates show up immediately;
-// icons and other static files are served cache-first with a background refresh.
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') self.skipWaiting();
+});
+
 const CODE_FILE = /\.(?:html|js|css|webmanifest)$/i;
 
 function scopeUrl(path) {
   return new URL(path, self.registration.scope).href;
 }
 
-async function networkFirst(req, fallbackPath) {
+function offlineResponse() {
+  return new Response('Offline', { status: 503, statusText: 'Offline' });
+}
+
+async function handleNavigate(event, req) {
   const cache = await caches.open(CACHE_NAME);
-  const fallbackUrl = fallbackPath ? scopeUrl(fallbackPath) : null;
+  const indexUrl = scopeUrl('./index.html');
   try {
-    const res = await fetch(req);
-    if (res && res.ok) {
-      const key = fallbackUrl || req;
-      cache.put(key, res.clone()).catch(() => {});
-    }
+    const preloaded = event.preloadResponse ? await event.preloadResponse.catch(() => null) : null;
+    const res = preloaded || await fetch(req);
+    if (res && res.ok) cache.put(indexUrl, res.clone()).catch(() => {});
     return res;
   } catch {
-    const cached = await cache.match(req, { ignoreSearch: true });
-    if (cached) return cached;
-    if (fallbackUrl) {
-      const shell = await cache.match(fallbackUrl);
-      if (shell) return shell;
-    }
-    return new Response('Offline', { status: 503, statusText: 'Offline' });
+    const cached = await cache.match(indexUrl) || await cache.match(scopeUrl('./'));
+    return cached || offlineResponse();
   }
 }
 
-async function cacheFirst(req) {
+async function networkFirst(req) {
   const cache = await caches.open(CACHE_NAME);
-  const cached = await cache.match(req);
-  const network = fetch(req)
-    .then((res) => {
-      if (res && res.ok) cache.put(req, res.clone()).catch(() => {});
-      return res;
-    });
+  try {
+    const res = await fetch(req);
+    if (res && res.ok) cache.put(req, res.clone()).catch(() => {});
+    return res;
+  } catch {
+    const cached = await cache.match(req, { ignoreSearch: true });
+    return cached || offlineResponse();
+  }
+}
+
+async function staleWhileRevalidate(event, req) {
+  const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(req, { ignoreSearch: true });
+  const network = fetch(req).then((res) => {
+    if (res && res.ok) cache.put(req, res.clone()).catch(() => {});
+    return res;
+  });
   if (cached) {
-    network.catch(() => {});
+    event.waitUntil(network.catch(() => {}));
     return cached;
   }
   try {
     return await network;
   } catch {
-    return new Response('Offline', { status: 503, statusText: 'Offline' });
+    return offlineResponse();
   }
 }
 
@@ -97,7 +113,7 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   if (req.mode === 'navigate') {
-    event.respondWith(networkFirst(req, './index.html'));
+    event.respondWith(handleNavigate(event, req));
     return;
   }
 
@@ -106,5 +122,5 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  event.respondWith(cacheFirst(req));
+  event.respondWith(staleWhileRevalidate(event, req));
 });

@@ -1,8 +1,10 @@
 {
   "id": "./",
-  "name": "Folio — Quick File Manager",
+  "name": "Folio — مدير الملفات السريع",
   "short_name": "Folio",
-  "description": "Fast, offline-first file manager with instant previews, smart search, folders, tags, and drag-and-drop arrangement for phone and desktop.",
+  "description": "مدير ملفات سريع يعمل دون اتصال، مع معاينة فورية وبحث ذكي ومجلدات ووسوم وسحب وإفلات للهاتف والحاسوب.",
+  "lang": "ar",
+  "dir": "rtl",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
@@ -39,23 +41,23 @@
   ],
   "shortcuts": [
     {
-      "name": "Search Files",
-      "short_name": "Search",
-      "description": "Jump straight to instant search",
+      "name": "البحث في الملفات",
+      "short_name": "بحث",
+      "description": "الانتقال مباشرة إلى البحث الفوري",
       "url": "./?action=search",
       "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     },
     {
-      "name": "Upload Files",
-      "short_name": "Upload",
-      "description": "Import files into Folio",
+      "name": "رفع ملفات",
+      "short_name": "رفع",
+      "description": "استيراد ملفات إلى Folio",
       "url": "./?action=upload",
       "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     },
     {
-      "name": "Starred Files",
-      "short_name": "Starred",
-      "description": "Open your starred files",
+      "name": "الملفات المميزة",
+      "short_name": "مميزة",
+      "description": "فتح الملفات المميزة بنجمة",
       "url": "./?view=starred",
       "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     }

@@ -3,22 +3,30 @@ import { icon, fileCategoryIcon } from './icons.js';
 import {
   uid, escapeHtml, getCategory, getExt, getMimeFromName, isTextEditable,
   formatBytes, formatRelativeDate, downloadBlob, debounce, highlightText,
-  buildZip, COLOR_LABELS, FOLDER_COLORS
+  buildZip, sha256Hex, COLOR_LABELS, FOLDER_COLORS
 } from './utils.js';
 import {
-  getAllFolders, saveFolder, deleteFolderRecord,
-  getAllFiles, saveFile, saveFilesBatch, getFileBlob, deleteFilePermanently,
-  getStorageEstimate, purgeLegacySamples, blobToBase64, dataUrlToBlob, isMemoryFallback
+  saveFolder, deleteFolderRecord,
+  saveFile, saveFilesBatch, getFileBlob, deleteFilePermanently,
+  getStorageEstimate, loadWorkspace, getMeta, setMeta, deleteMeta,
+  blobToBase64, dataUrlToBlob, isMemoryFallback
 } from './db.js';
 import {
   isPro, PRO_FEATURES, PRO_PLANS, ACCENT_PRESETS, isBillingConfigured,
   startCheckout, getAccent, applyAccent, setProEntitlement
 } from './pro.js';
-import { PreviewController } from './preview.js';
 import {
   isLocalFolderSupported, pickLocalFolder, scanLocalFolder,
   readLocalFileBlob, writeLocalFileText
 } from './fs-bridge.js';
+import { t, getLang, setLang, applyDocumentLang, LOCALES } from './i18n.js';
+import { parseSearchQuery } from './search.js';
+import { groupBySize, groupDuplicates } from './duplicates.js';
+import {
+  getCachedThumbUrl, setCachedThumbUrl, evictThumbUrl,
+  thumbStamp, makeThumbnail, isThumbable
+} from './thumbs.js';
+import { initPWA, applyUpdate } from './pwa.js';
 
 const TYPE_FILTERS = [
   { id: 'image', label: 'Images', ico: 'image' },
@@ -45,21 +53,37 @@ const state = {
   selectMode: false,
   selectedIds: new Set(),
   focusedId: null,
+  lastSelectedId: null,
+  visibleFiles: [],
   theme: 'light',
+  online: navigator.onLine !== false,
   undoStack: [],
   deferredInstallPrompt: null,
+  waitingWorker: null,
+  storageQuota: null, // { quota, ts }
   dragFileId: null,
   dragCounter: 0
 };
 
-// Object URL cache for image thumbnails
-const thumbCache = new Map();
 let previewCtrl = null;
+let PreviewController = null;
+let previewLoadPromise = null;
+let thumbJob = 0;
+let thumbObserver = null;
+
+function ensurePreviewController() {
+  if (PreviewController) return Promise.resolve(PreviewController);
+  if (!previewLoadPromise) {
+    previewLoadPromise = import('./preview.js')
+      .then((mod) => { PreviewController = mod.PreviewController; return PreviewController; })
+      .catch((err) => { previewLoadPromise = null; throw err; });
+  }
+  return previewLoadPromise;
+}
 
 function evictThumb(id) {
-  if (!thumbCache.has(id)) return;
-  URL.revokeObjectURL(thumbCache.get(id));
-  thumbCache.delete(id);
+  evictThumbUrl(id);
+  deleteMeta(`thumb:${id}`).catch(() => {});
 }
 
 // DOM refs
@@ -104,8 +128,81 @@ const els = {
   btnThemeToggle: $('#btn-theme-toggle'),
   btnSelectMode: $('#btn-select-mode'),
   btnViewGrid: $('#btn-view-grid'),
-  btnViewList: $('#btn-view-list')
+  btnViewList: $('#btn-view-list'),
+  btnLangToggle: $('#btn-lang-toggle'),
+  netPill: $('#net-pill')
 };
+
+// Localize static markup declared with data-i18n* attributes
+function localizeStatic() {
+  document.querySelectorAll('[data-i18n]').forEach((el) => {
+    el.textContent = t(el.dataset.i18n);
+  });
+  document.querySelectorAll('[data-i18n-html]').forEach((el) => {
+    el.innerHTML = t(el.dataset.i18nHtml);
+  });
+  document.querySelectorAll('[data-i18n-title]').forEach((el) => {
+    el.setAttribute('title', t(el.dataset.i18nTitle));
+  });
+  document.querySelectorAll('[data-i18n-aria-label]').forEach((el) => {
+    el.setAttribute('aria-label', t(el.dataset.i18nAriaLabel));
+  });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+    el.setAttribute('placeholder', t(el.dataset.i18nPlaceholder));
+  });
+  document.title = t('Folio — Quick File Manager');
+  const desc = document.querySelector('meta[name="description"]');
+  if (desc) desc.setAttribute('content', t('Fast, offline-first file manager with built-in quick previews, smart search, folders, tags, and drag-and-drop arrangement. Works on phone and computer and installs as an app.'));
+  if (els.btnLangToggle) {
+    const next = getLang() === 'ar' ? 'en' : 'ar';
+    els.btnLangToggle.textContent = getLang() === 'ar' ? 'EN' : 'ع';
+    els.btnLangToggle.setAttribute('title', t('Switch language to {lang}', { lang: LOCALES[next].name }));
+    els.btnLangToggle.setAttribute('aria-label', t('Switch language'));
+  }
+  if (els.netPill) els.netPill.textContent = t('Offline');
+  // Localize <select> options
+  els.sortSelect.querySelectorAll('option[data-i18n]').forEach((opt) => {
+    opt.textContent = t(opt.dataset.i18n);
+  });
+}
+
+async function toggleLanguage() {
+  const next = getLang() === 'ar' ? 'en' : 'ar';
+  setLang(next);
+  applyDocumentLang(next);
+  closeModal();
+  closeCommandPalette();
+  if (previewCtrl?.isOpen) previewCtrl.close({ skipSave: true });
+  localizeStatic();
+  render();
+  syncThemeColor();
+}
+
+async function handleUpdateReady(worker) {
+  state.waitingWorker = worker;
+  const msg = t('A new version is available');
+  showActionToast(msg, t('Reload'), () => applyUpdate(worker), 12000);
+}
+
+function updateNetworkUI(isOffline) {
+  state.online = !isOffline;
+  if (els.netPill) els.netPill.classList.toggle('hidden', !isOffline);
+  renderLocalBanner();
+}
+
+// Toast with one action button (used for updates)
+function showActionToast(message, actionLabel, onAction, duration = 6000) {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.innerHTML = `<span>${escapeHtml(message)}</span>`;
+  const btn = document.createElement('button');
+  btn.className = 'toast-undo';
+  btn.textContent = actionLabel;
+  btn.onclick = () => { el.remove(); onAction(); };
+  el.appendChild(btn);
+  els.toastStack.appendChild(el);
+  if (duration > 0) setTimeout(() => el.remove(), duration);
+}
 
 function activeFolders() {
   return state.localMount ? state.localMount.folders : state.folders;
@@ -222,13 +319,15 @@ function initStaticIcons() {
 
 // Compute filtered & sorted visible folders and files
 function getVisibleItems() {
-  const q = state.searchQuery.trim().toLowerCase();
-  const hasFilters = Boolean(q || state.typeFilter || state.colorFilter || state.tagFilter);
+  const parsed = parseSearchQuery(state.searchQuery);
+  const q = parsed.text;
+  const hasTokenFilters = parsed.tokens.length > 0;
+  const hasFilters = Boolean(q || hasTokenFilters || state.typeFilter || state.colorFilter || state.tagFilter);
   const allFolders = activeFolders();
   const allFiles = activeFiles();
 
   const byOrder = (a, b) => (a.order ?? 0) - (b.order ?? 0) || a.name.localeCompare(b.name);
-  const noTypeFilters = !state.typeFilter && !state.colorFilter && !state.tagFilter;
+  const noTypeFilters = !state.typeFilter && !state.colorFilter && !state.tagFilter && !hasTokenFilters;
   let visibleFolders = [];
   if (noTypeFilters && state.view === 'folder') {
     visibleFolders = allFolders.filter((f) => (f.parentId || null) === state.currentFolderId);
@@ -238,8 +337,6 @@ function getVisibleItems() {
     visibleFolders = q
       ? allFolders.filter((f) => f.name.toLowerCase().includes(q) || getFolderPath(f.id).toLowerCase().includes(q)).slice(0, 8)
       : allFolders.filter((f) => !f.parentId).sort(byOrder);
-  } else if (noTypeFilters && q && state.view === 'recent') {
-    visibleFolders = [];
   }
 
   // Every view keeps its own scope (starred, unfiled, folder, recent, trash)
@@ -265,8 +362,19 @@ function getVisibleItems() {
     list = list.filter((f) => (f.tags || []).includes(state.tagFilter));
   }
 
+  // Smart query tokens (type:, ext:, tag:, star:, folder:, size:)
+  if (hasTokenFilters) {
+    if (parsed.category) list = list.filter((f) => getCategory(f.mime, f.name) === parsed.category);
+    if (parsed.ext) list = list.filter((f) => getExt(f.name) === parsed.ext);
+    if (parsed.tag) list = list.filter((f) => (f.tags || []).some((x) => String(x).toLowerCase() === parsed.tag));
+    if (parsed.starred !== null) list = list.filter((f) => Boolean(f.starred) === parsed.starred);
+    if (parsed.folder) list = list.filter((f) => getFolderPath(f.folderId).toLowerCase().includes(parsed.folder));
+    if (parsed.minSize !== null) list = list.filter((f) => (f.size || 0) >= parsed.minSize);
+    if (parsed.maxSize !== null) list = list.filter((f) => (f.size || 0) <= parsed.maxSize);
+  }
+
   // Fast relevance search across name, folder, tags, note, and file content
-  let snippetMap = new Map();
+  const snippetMap = new Map();
   if (q) {
     const scored = [];
     for (const f of list) {
@@ -298,7 +406,7 @@ function getVisibleItems() {
     list = sortFiles(list);
   }
 
-  return { folders: visibleFolders, files: list, snippetMap };
+  return { folders: visibleFolders, files: list, snippetMap, parsed, hasFilters };
 }
 
 function sortFiles(list) {
@@ -364,11 +472,11 @@ function render() {
 function renderLocalBanner() {
   if (state.localMount) {
     els.localBanner.classList.remove('hidden');
-    els.localBannerText.textContent = `Mounted folder: ${state.localMount.rootName} (${state.localMount.files.length} files)`;
-    els.workspaceBadge.textContent = `Local · ${state.localMount.rootName}`;
+    els.localBannerText.textContent = t('Mounted folder: {name} ({n} files)', { name: state.localMount.rootName, n: state.localMount.files.length });
+    els.workspaceBadge.textContent = t('Local · {name}', { name: state.localMount.rootName });
   } else {
     els.localBanner.classList.add('hidden');
-    els.workspaceBadge.textContent = 'Offline Workspace';
+    els.workspaceBadge.textContent = t('Offline Workspace');
   }
 }
 
@@ -376,11 +484,11 @@ function renderSidebar() {
   const files = activeFiles();
   const live = files.filter((f) => !f.trashed);
   const views = [
-    { id: 'all', label: 'All Files', ico: 'layers', count: live.length },
-    { id: 'recent', label: 'Recents', ico: 'clock', count: live.filter((f) => (f.updatedAt || 0) >= Date.now() - 86400000 * 14).length },
-    { id: 'starred', label: 'Starred', ico: 'star', count: live.filter((f) => f.starred).length },
-    { id: 'inbox', label: 'Unfiled', ico: 'inbox', count: live.filter((f) => f.folderId === null).length },
-    ...(state.localMount ? [] : [{ id: 'trash', label: 'Trash', ico: 'trash', count: files.filter((f) => f.trashed).length }])
+    { id: 'all', label: t('All Files'), ico: 'layers', count: live.length },
+    { id: 'recent', label: t('Recents'), ico: 'clock', count: live.filter((f) => (f.updatedAt || 0) >= Date.now() - 86400000 * 14).length },
+    { id: 'starred', label: t('Starred'), ico: 'star', count: live.filter((f) => f.starred).length },
+    { id: 'inbox', label: t('Unfiled'), ico: 'inbox', count: live.filter((f) => f.folderId === null).length },
+    ...(state.localMount ? [] : [{ id: 'trash', label: t('Trash'), ico: 'trash', count: files.filter((f) => f.trashed).length }])
   ];
 
   els.navViews.innerHTML = views.map((v) => `
@@ -426,7 +534,7 @@ function renderSidebar() {
       }).join('');
   };
 
-  els.navFolders.innerHTML = renderBranch(null) || '<li class="muted" style="padding:4px 10px;font-size:12px;">No folders yet</li>';
+  els.navFolders.innerHTML = renderBranch(null) || `<li class="muted" style="padding:4px 10px;font-size:12px;">${t('No folders yet')}</li>`;
   els.navFolders.querySelectorAll('[data-nav-folder]').forEach((btn) => {
     const fid = btn.dataset.navFolder;
     btn.onclick = () => {
@@ -437,9 +545,9 @@ function renderSidebar() {
   });
 
   // Type chips
-  els.navTypes.innerHTML = TYPE_FILTERS.map((t) => `
-    <button class="type-chip ${state.typeFilter === t.id ? 'active' : ''}" data-type="${t.id}">
-      ${icon(t.ico, 14)}<span>${t.label}</span>
+  els.navTypes.innerHTML = TYPE_FILTERS.map((tf) => `
+    <button class="type-chip ${state.typeFilter === tf.id ? 'active' : ''}" data-type="${tf.id}">
+      ${icon(tf.ico, 14)}<span>${t(tf.label)}</span>
     </button>
   `).join('');
   els.navTypes.querySelectorAll('[data-type]').forEach((btn) => {
@@ -452,7 +560,7 @@ function renderSidebar() {
 
   // Color label dots
   els.navColors.innerHTML = COLOR_LABELS.map((c) => `
-    <button class="color-filter-dot ${state.colorFilter === c.id ? 'active' : ''}" data-color="${c.id}" style="background:${c.hex}" title="Filter by ${c.name}"></button>
+    <button class="color-filter-dot ${state.colorFilter === c.id ? 'active' : ''}" data-color="${c.id}" style="background:${c.hex}" title="${t('Filter by {name}', { name: t(c.name) })}"></button>
   `).join('');
   els.navColors.querySelectorAll('[data-color]').forEach((btn) => {
     btn.onclick = () => {
@@ -468,7 +576,7 @@ function renderSidebar() {
   const sortedTags = Array.from(tagCounts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   els.navTags.innerHTML = sortedTags.map(([tag, count]) => `
     <button class="tag-chip ${state.tagFilter === tag ? 'active' : ''}" data-tag="${escapeHtml(tag)}">#${escapeHtml(tag)} <span style="opacity:.6">${count}</span></button>
-  `).join('') || '<span class="muted" style="font-size:12px;">Add tags to organize faster</span>';
+  `).join('') || `<span class="muted" style="font-size:12px;">${t('Add tags to organize faster')}</span>`;
   els.navTags.querySelectorAll('[data-tag]').forEach((btn) => {
     btn.onclick = () => {
       state.tagFilter = state.tagFilter === btn.dataset.tag ? null : btn.dataset.tag;
@@ -479,41 +587,46 @@ function renderSidebar() {
 
   // Tools
   const tools = [
-    { id: 'local', label: state.localMount ? 'Switch local folder' : 'Open local folder', ico: 'hardDrive' },
-    { id: 'insights', label: 'Workspace insights', ico: 'layers', pro: true },
-    { id: 'zip', label: 'Export all as ZIP', ico: 'archive' },
-    { id: 'backup', label: 'Backup workspace', ico: 'download' },
-    { id: 'restore', label: 'Import backup', ico: 'upload' }
+    { id: 'local', label: t(state.localMount ? 'Switch local folder' : 'Open local folder'), ico: 'hardDrive' },
+    { id: 'duplicates', label: t('Find duplicates'), ico: 'copy' },
+    { id: 'insights', label: t('Workspace insights'), ico: 'layers', pro: true },
+    { id: 'zip', label: t('Export all as ZIP'), ico: 'archive' },
+    { id: 'backup', label: t('Backup workspace'), ico: 'download' },
+    { id: 'restore', label: t('Import backup'), ico: 'upload' },
+    { id: 'shortcuts', label: t('Keyboard shortcuts'), ico: 'keyboard' }
   ];
-  els.navTools.innerHTML = tools.map((t) => `
-    <li><button class="nav-item" data-tool="${t.id}">${icon(t.ico, 16)}<span class="nav-title">${t.label}</span>${t.pro ? `<span class="pro-pill">PRO</span>` : ''}</button></li>
+  els.navTools.innerHTML = tools.map((tool) => `
+    <li><button class="nav-item" data-tool="${tool.id}">${icon(tool.ico, 16)}<span class="nav-title">${tool.label}</span>${tool.pro ? `<span class="pro-pill">PRO</span>` : ''}</button></li>
   `).join('');
   els.navTools.querySelectorAll('[data-tool]').forEach((btn) => {
     btn.onclick = () => {
       closeDrawer();
       const id = btn.dataset.tool;
       if (id === 'local') mountLocalFolderAction();
-      else if (id === 'insights') requirePro('Workspace insights', openInsightsModal);
+      else if (id === 'duplicates') findDuplicatesAction();
+      else if (id === 'insights') requirePro(t('Workspace insights'), openInsightsModal);
       else if (id === 'zip') exportZipAction(activeFiles().filter((f) => !f.trashed));
       else if (id === 'backup') exportBackupAction();
       else if (id === 'restore') els.inputBackup.click();
+      else if (id === 'shortcuts') openShortcutsModal();
     };
   });
 }
 
 function renderBreadcrumbs() {
   const labels = {
-    all: 'All Files', recent: 'Recents', starred: 'Starred',
-    inbox: 'Unfiled', trash: 'Trash'
+    all: t('All Files'), recent: t('Recents'), starred: t('Starred'),
+    inbox: t('Unfiled'), trash: t('Trash')
   };
   if (state.view !== 'folder') {
-    els.breadcrumbs.innerHTML = `<button class="crumb-btn current">${escapeHtml(labels[state.view] || 'All Files')}</button>`;
+    els.breadcrumbs.innerHTML = `<button class="crumb-btn current">${escapeHtml(labels[state.view] || t('All Files'))}</button>`;
     return;
   }
   const chain = getFolderChain(state.currentFolderId);
-  let html = `<button class="crumb-btn" data-crumb="__root__">${icon('home', 15)}<span>${state.localMount ? escapeHtml(state.localMount.rootName) : 'All Files'}</span></button>`;
+  let html = `<button class="crumb-btn" data-crumb="__root__">${icon('home', 15)}<span>${state.localMount ? escapeHtml(state.localMount.rootName) : t('All Files')}</span></button>`;
   chain.forEach((f, idx) => {
-    html += `<span class="crumb-sep">${icon('chevronRight', 14)}</span>`;
+    const sepIco = getLang() === 'ar' ? 'chevronLeft' : 'chevronRight';
+    html += `<span class="crumb-sep">${icon(sepIco, 14)}</span>`;
     html += `<button class="crumb-btn ${idx === chain.length - 1 ? 'current' : ''}" data-crumb="${f.id}">${escapeHtml(f.name)}</button>`;
   });
   els.breadcrumbs.innerHTML = html;
@@ -524,37 +637,69 @@ function renderBreadcrumbs() {
   });
 }
 
+function removeSearchToken(raw) {
+  const current = els.searchInput.value;
+  const idx = current.indexOf(raw);
+  const next = idx === -1
+    ? current
+    : (current.slice(0, idx) + current.slice(idx + raw.length)).replace(/\s{2,}/g, ' ').trim();
+  els.searchInput.value = next;
+  state.searchQuery = next;
+  syncSearchUI();
+  render();
+}
+
 function renderFilterPills() {
   const pills = [];
-  if (state.searchQuery.trim()) {
-    pills.push(`<button class="f-pill active" data-clear="search">Search: "${escapeHtml(state.searchQuery.trim())}" <span class="x-close">${icon('x', 12)}</span></button>`);
+  const parsed = parseSearchQuery(state.searchQuery);
+  const tokenLabels = {
+    type: t('Type'), ext: 'EXT', tag: '#', star: '★', folder: t('Folder'), size: t('Size')
+  };
+  for (const tok of parsed.tokens) {
+    pills.push(`<button class="f-pill active" data-remove-token="${escapeHtml(tok.raw)}" title="${escapeHtml(tok.raw)}">${tokenLabels[tok.key] || tok.key}: ${escapeHtml(String(tok.value))} <span class="x-close">${icon('x', 12)}</span></button>`);
+  }
+  if (parsed.text) {
+    pills.push(`<button class="f-pill active" data-clear="search">${t('Search')}: "${escapeHtml(parsed.text)}" <span class="x-close">${icon('x', 12)}</span></button>`);
   }
   if (state.typeFilter) {
-    const lbl = TYPE_FILTERS.find((t) => t.id === state.typeFilter)?.label || state.typeFilter;
-    pills.push(`<button class="f-pill active" data-clear="type">${lbl} <span class="x-close">${icon('x', 12)}</span></button>`);
+    const lbl = TYPE_FILTERS.find((x) => x.id === state.typeFilter)?.label || state.typeFilter;
+    pills.push(`<button class="f-pill active" data-clear="type">${t(lbl)} <span class="x-close">${icon('x', 12)}</span></button>`);
   }
   if (state.colorFilter) {
     const c = COLOR_LABELS.find((x) => x.id === state.colorFilter);
-    pills.push(`<button class="f-pill active" data-clear="color"><span class="color-dot" style="background:${c?.hex}"></span> ${c?.name || state.colorFilter} <span class="x-close">${icon('x', 12)}</span></button>`);
+    pills.push(`<button class="f-pill active" data-clear="color"><span class="color-dot" style="background:${c?.hex}"></span> ${t(c?.name || state.colorFilter)} <span class="x-close">${icon('x', 12)}</span></button>`);
   }
   if (state.tagFilter) {
     pills.push(`<button class="f-pill active" data-clear="tag">#${escapeHtml(state.tagFilter)} <span class="x-close">${icon('x', 12)}</span></button>`);
   }
   if (pills.length) {
-    pills.push(`<button class="f-pill" data-clear="all">Clear all</button>`);
+    pills.push(`<button class="f-pill" data-clear="all">${t('Clear all')}</button>`);
   } else {
     // Quick access pills for speed on phone & desktop
-    pills.push(`<button class="f-pill ${state.typeFilter === 'image' ? 'active' : ''}" data-quick-type="image">${icon('image', 13)} Images</button>`);
-    pills.push(`<button class="f-pill ${state.typeFilter === 'pdf' ? 'active' : ''}" data-quick-type="pdf">${icon('filePdf', 13)} PDFs</button>`);
-    pills.push(`<button class="f-pill ${state.typeFilter === 'text' ? 'active' : ''}" data-quick-type="text">${icon('fileText', 13)} Docs</button>`);
-    pills.push(`<button class="f-pill ${state.typeFilter === 'code' ? 'active' : ''}" data-quick-type="code">${icon('fileCode', 13)} Code</button>`);
-    pills.push(`<button class="f-pill ${state.view === 'starred' ? 'active' : ''}" data-quick-view="starred">${icon('star', 13)} Starred</button>`);
+    pills.push(`<button class="f-pill ${state.typeFilter === 'image' ? 'active' : ''}" data-quick-type="image">${icon('image', 13)} ${t('Images')}</button>`);
+    pills.push(`<button class="f-pill ${state.typeFilter === 'pdf' ? 'active' : ''}" data-quick-type="pdf">${icon('filePdf', 13)} ${t('PDFs')}</button>`);
+    pills.push(`<button class="f-pill ${state.typeFilter === 'text' ? 'active' : ''}" data-quick-type="text">${icon('fileText', 13)} ${t('Docs')}</button>`);
+    pills.push(`<button class="f-pill ${state.typeFilter === 'code' ? 'active' : ''}" data-quick-type="code">${icon('fileCode', 13)} ${t('Code')}</button>`);
+    pills.push(`<button class="f-pill ${state.view === 'starred' ? 'active' : ''}" data-quick-view="starred">${icon('star', 13)} ${t('Starred')}</button>`);
   }
   els.filterPills.innerHTML = pills.join('');
+  els.filterPills.querySelectorAll('[data-remove-token]').forEach((b) => {
+    b.onclick = () => removeSearchToken(b.dataset.removeToken);
+  });
   els.filterPills.querySelectorAll('[data-clear]').forEach((b) => {
     b.onclick = () => {
       const k = b.dataset.clear;
-      if (k === 'search' || k === 'all') { state.searchQuery = ''; els.searchInput.value = ''; syncSearchUI(); }
+      if (k === 'search' || k === 'all') {
+        if (k === 'search' && parseSearchQuery(state.searchQuery).tokens.length) {
+          // Remove only free text, keep typed tokens
+          const tokens = parseSearchQuery(state.searchQuery).tokens.map((x) => x.raw).join(' ');
+          els.searchInput.value = tokens;
+          state.searchQuery = tokens;
+        } else {
+          state.searchQuery = ''; els.searchInput.value = '';
+        }
+        syncSearchUI();
+      }
       if (k === 'type' || k === 'all') state.typeFilter = null;
       if (k === 'color' || k === 'all') state.colorFilter = null;
       if (k === 'tag' || k === 'all') state.tagFilter = null;
@@ -579,16 +724,17 @@ function renderControls() {
 
 function renderMainContent() {
   const { folders, files, snippetMap } = getVisibleItems();
+  state.visibleFiles = files;
   const totalCount = folders.length + files.length;
-  els.itemCount.textContent = `${totalCount} ${totalCount === 1 ? 'item' : 'items'}`;
+  els.itemCount.textContent = `${totalCount} ${totalCount === 1 ? t('item') : t('items')}`;
 
   let html = '';
 
   if (state.view === 'trash' && files.length) {
     html += `
       <div class="trash-banner">
-        <span>Items in Trash can be restored or deleted permanently.</span>
-        <button class="btn danger sm" id="btn-empty-trash">Empty Trash</button>
+        <span>${t('Items in Trash can be restored or deleted permanently.')}</span>
+        <button class="btn danger sm" id="btn-empty-trash">${t('Empty Trash')}</button>
       </div>
     `;
   }
@@ -596,21 +742,21 @@ function renderMainContent() {
   if (folders.length) {
     html += `
       <div class="section-heading">
-        <span>Folders</span>
-        <span class="drag-hint hide-mobile">Drop files onto a folder to move</span>
+        <span>${t('Folders')}</span>
+        <span class="drag-hint hide-mobile">${t('Drop files onto a folder to move')}</span>
       </div>
       <div class="folders-grid">
         ${folders.map((f) => {
           const count = activeFiles().filter((x) => !x.trashed && x.folderId === f.id).length;
           const col = escapeHtml(f.color || '#3B82F6');
           return `
-            <div class="folder-card" data-folder-card="${f.id}" tabindex="0" role="button" aria-label="Folder ${escapeHtml(f.name)}">
+            <div class="folder-card" data-folder-card="${f.id}" tabindex="0" role="button" aria-label="${t('Folder')} ${escapeHtml(f.name)}">
               <div class="folder-ico-box" style="background:${col}1f;color:${col}">${icon('folder', 21)}</div>
               <div class="folder-meta">
-                <div class="folder-name">${highlightText(f.name, state.searchQuery)}</div>
-                <div class="folder-count">${count} ${count === 1 ? 'file' : 'files'}</div>
+                <div class="folder-name">${highlightText(f.name, parseSearchQuery(state.searchQuery).text)}</div>
+                <div class="folder-count">${count} ${count === 1 ? t('file') : t('files')}</div>
               </div>
-              <button class="mini-icon-btn" data-folder-menu="${f.id}" aria-label="Folder options">${icon('more', 16)}</button>
+              <button class="mini-icon-btn" data-folder-menu="${f.id}" aria-label="${t('Folder options')}">${icon('more', 16)}</button>
             </div>
           `;
         }).join('')}
@@ -621,8 +767,8 @@ function renderMainContent() {
   if (files.length) {
     html += `
       <div class="section-heading">
-        <span>${state.searchQuery.trim() ? 'Matching Files' : 'Files'}</span>
-        ${state.sortBy === 'manual' ? '<span class="drag-hint hide-mobile">Drag cards to arrange order</span>' : ''}
+        <span>${state.searchQuery.trim() ? t('Matching Files') : t('Files')}</span>
+        ${state.sortBy === 'manual' ? `<span class="drag-hint hide-mobile">${t('Drag cards to arrange order')}</span>` : ''}
       </div>
     `;
     if (state.layout === 'grid') {
@@ -632,10 +778,10 @@ function renderMainContent() {
         <div class="files-list">
           <div class="list-row list-head">
             <div></div>
-            <div>Name</div>
-            <div class="list-col-hide-sm">Folder</div>
-            <div class="list-col-hide-sm">Size</div>
-            <div class="list-col-hide-sm">Modified</div>
+            <div>${t('Name')}</div>
+            <div class="list-col-hide-sm">${t('Folder')}</div>
+            <div class="list-col-hide-sm">${t('Size')}</div>
+            <div class="list-col-hide-sm">${t('Modified')}</div>
             <div></div>
           </div>
           ${files.map((f) => renderFileRow(f, snippetMap)).join('')}
@@ -678,37 +824,10 @@ function renderMainContent() {
     });
   });
 
-  // Bind file cards / rows
-  els.contentArea.querySelectorAll('[data-file-id]').forEach((el) => {
-    const fid = el.dataset.fileId;
-    const file = files.find((x) => x.id === fid);
-    if (!file) return;
-
-    el.addEventListener('click', (e) => {
-      if (e.target.closest('[data-act]')) return;
-      if (state.selectMode || e.ctrlKey || e.metaKey) {
-        toggleSelect(fid);
-        return;
-      }
-      state.focusedId = fid;
-      openPreview(files, files.indexOf(file));
-    });
-
-    el.addEventListener('keydown', (e) => {
-      if (e.target !== el || (e.key !== 'Enter' && e.key !== ' ')) return;
-      e.preventDefault();
-      if (state.selectMode) { toggleSelect(fid); return; }
-      state.focusedId = fid;
-      openPreview(files, files.indexOf(file));
-    });
-
-    el.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      openFileMenu(file);
-    });
-
-    // Drag & drop reorder / move
-    if (!state.localMount && !file.trashed) {
+  // Drag & drop reorder / move (per-card listeners; clicks are delegated once in bindEvents)
+  if (!state.localMount && state.view !== 'trash') {
+    els.contentArea.querySelectorAll('[data-file-id]').forEach((el) => {
+      const fid = el.dataset.fileId;
       el.setAttribute('draggable', 'true');
       el.addEventListener('dragstart', (e) => {
         state.dragFileId = fid;
@@ -746,32 +865,70 @@ function renderMainContent() {
           ? (e.clientY < rect.top + rect.height / 2)
           : (e.clientX < rect.left + rect.width / 2);
         el.classList.remove('drag-over-before', 'drag-over-after');
-        await reorderFiles(files, draggedId, fid, before);
+        await reorderFiles(state.visibleFiles, draggedId, fid, before);
       });
-    }
-  });
-
-  // Inline card action buttons
-  els.contentArea.querySelectorAll('[data-act="check"]').forEach((b) => {
-    b.onclick = (e) => { e.stopPropagation(); toggleSelect(b.dataset.fid); };
-  });
-  els.contentArea.querySelectorAll('[data-act="star"]').forEach((b) => {
-    b.onclick = (e) => {
-      e.stopPropagation();
-      const file = activeFiles().find((x) => x.id === b.dataset.fid);
-      if (file) toggleStar(file);
-    };
-  });
-  els.contentArea.querySelectorAll('[data-act="menu"]').forEach((b) => {
-    b.onclick = (e) => {
-      e.stopPropagation();
-      const file = activeFiles().find((x) => x.id === b.dataset.fid);
-      if (file) openFileMenu(file);
-    };
-  });
+    });
+  }
 
   // Hydrate image thumbnails asynchronously
   hydrateThumbnails(files);
+}
+
+// Delegated interactions for file cards / rows (bound once)
+function handleContentClick(e) {
+  const actBtn = e.target.closest('[data-act]');
+  if (actBtn) {
+    e.stopPropagation();
+    const fid = actBtn.dataset.fid;
+    const file = activeFiles().find((x) => x.id === fid);
+    if (!file) return;
+    if (actBtn.dataset.act === 'check') toggleSelect(fid);
+    else if (actBtn.dataset.act === 'star') toggleStar(file);
+    else if (actBtn.dataset.act === 'menu') openFileMenu(file);
+    return;
+  }
+  const card = e.target.closest('[data-file-id]');
+  if (card && els.contentArea.contains(card)) {
+    const fid = card.dataset.fileId;
+    const files = state.visibleFiles;
+    const idx = files.findIndex((x) => x.id === fid);
+    if (idx === -1) return;
+    if (e.shiftKey && state.lastSelectedId) {
+      e.preventDefault();
+      selectRange(state.lastSelectedId, fid);
+      return;
+    }
+    if (state.selectMode || e.ctrlKey || e.metaKey) {
+      toggleSelect(fid);
+      return;
+    }
+    state.focusedId = fid;
+    state.lastSelectedId = fid;
+    openPreview(files, idx);
+  }
+}
+
+function handleContentKeydown(e) {
+  const card = e.target.closest?.('[data-file-id]');
+  if (!card || e.target !== card) return;
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  e.preventDefault();
+  const fid = card.dataset.fileId;
+  const files = state.visibleFiles;
+  const idx = files.findIndex((x) => x.id === fid);
+  if (idx === -1) return;
+  if (state.selectMode || e.ctrlKey || e.metaKey) { toggleSelect(fid); return; }
+  state.focusedId = fid;
+  state.lastSelectedId = fid;
+  openPreview(files, idx);
+}
+
+function handleContentContextMenu(e) {
+  const card = e.target.closest('.file-card, .list-row[data-file-id]');
+  if (!card || !els.contentArea.contains(card)) return;
+  e.preventDefault();
+  const file = activeFiles().find((x) => x.id === card.dataset.fileId);
+  if (file) openFileMenu(file);
 }
 
 function renderFileCard(f, snippetMap) {
@@ -779,10 +936,10 @@ function renderFileCard(f, snippetMap) {
   const ext = getExt(f.name) || cat;
   const labelObj = COLOR_LABELS.find((c) => c.id === f.color);
   const selected = state.selectedIds.has(f.id);
-  const cachedThumb = thumbCache.get(f.id);
+  const cachedThumb = getCachedThumbUrl(f.id);
   const thumbHtml = cat === 'image'
     ? (cachedThumb
-        ? `<img src="${cachedThumb}" alt="" loading="lazy" />`
+        ? `<img src="${cachedThumb}" alt="" loading="lazy" decoding="async" />`
         : `<div class="file-thumb-icon cat-image" data-thumb-slot="${f.id}">${fileCategoryIcon(cat, 26)}</div>`)
     : `<div class="file-thumb-icon cat-${cat}">${fileCategoryIcon(cat, 26)}</div>`;
   const snippet = snippetMap.get(f.id);
@@ -790,15 +947,15 @@ function renderFileCard(f, snippetMap) {
   return `
     <article class="file-card ${selected ? 'selected' : ''}" data-file-id="${f.id}" tabindex="0">
       <div class="file-thumb">
-        <button class="card-check" data-act="check" data-fid="${f.id}" aria-label="Select file">${icon('check', 13)}</button>
-        <button class="card-star-btn ${f.starred ? 'active' : ''}" data-act="star" data-fid="${f.id}" aria-label="${f.starred ? 'Unstar' : 'Star'}">${icon('star', 14)}</button>
+        <button class="card-check" data-act="check" data-fid="${f.id}" aria-label="${t('Select file')}">${icon('check', 13)}</button>
+        <button class="card-star-btn ${f.starred ? 'active' : ''}" data-act="star" data-fid="${f.id}" aria-label="${f.starred ? t('Unstar') : t('Star')}">${icon('star', 14)}</button>
         ${thumbHtml}
         <span class="ext-badge">${escapeHtml(ext.slice(0, 5))}</span>
       </div>
       <div class="file-info">
         <div class="file-name-row">
-          <div class="file-name" title="${escapeHtml(f.name)}">${highlightText(f.name, state.searchQuery)}</div>
-          <button class="mini-icon-btn" data-act="menu" data-fid="${f.id}" aria-label="More options">${icon('more', 15)}</button>
+          <div class="file-name" title="${escapeHtml(f.name)}">${highlightText(f.name, parseSearchQuery(state.searchQuery).text)}</div>
+          <button class="mini-icon-btn" data-act="menu" data-fid="${f.id}" aria-label="${t('More options')}">${icon('more', 15)}</button>
         </div>
         <div class="file-sub">
           ${labelObj ? `<span class="color-dot" style="background:${labelObj.hex}" title="${labelObj.name}"></span>` : ''}
@@ -806,7 +963,7 @@ function renderFileCard(f, snippetMap) {
           <span>·</span>
           <span>${formatRelativeDate(f.updatedAt)}</span>
         </div>
-        ${snippet ? `<div class="file-snippet">${highlightText(snippet, state.searchQuery)}</div>` : ''}
+        ${snippet ? `<div class="file-snippet">${highlightText(snippet, parseSearchQuery(state.searchQuery).text)}</div>` : ''}
         ${(f.tags || []).length ? `<div class="file-tags">${f.tags.slice(0, 3).map((t) => `<span class="tag-chip">#${escapeHtml(t)}</span>`).join('')}</div>` : ''}
       </div>
     </article>
@@ -817,32 +974,32 @@ function renderFileRow(f, snippetMap) {
   const cat = getCategory(f.mime, f.name);
   const labelObj = COLOR_LABELS.find((c) => c.id === f.color);
   const selected = state.selectedIds.has(f.id);
-  const folderName = f.folderId ? getFolderPath(f.folderId) : 'Unfiled';
-  const cachedThumb = thumbCache.get(f.id);
+  const folderName = f.folderId ? getFolderPath(f.folderId) : t('Unfiled');
+  const cachedThumb = getCachedThumbUrl(f.id);
   const thumbHtml = cat === 'image' && cachedThumb
-    ? `<img src="${cachedThumb}" alt="" loading="lazy" />`
+    ? `<img src="${cachedThumb}" alt="" loading="lazy" decoding="async" />`
     : fileCategoryIcon(cat, 17);
   const snippet = snippetMap.get(f.id);
 
   return `
     <div class="list-row ${selected ? 'selected' : ''}" data-file-id="${f.id}" role="row">
-      <button class="row-check" data-act="check" data-fid="${f.id}" aria-label="Select file">${icon('check', 12)}</button>
+      <button class="row-check" data-act="check" data-fid="${f.id}" aria-label="${t('Select file')}">${icon('check', 12)}</button>
       <div class="list-name-cell">
         <div class="list-thumb cat-${cat}" ${cat === 'image' && !cachedThumb ? `data-thumb-slot="${f.id}"` : ''}>${thumbHtml}</div>
         <div class="list-title-wrap">
           <div class="list-title">
             ${labelObj ? `<span class="color-dot" style="background:${labelObj.hex}"></span>` : ''}
-            <span>${highlightText(f.name, state.searchQuery)}</span>
+            <span>${highlightText(f.name, parseSearchQuery(state.searchQuery).text)}</span>
           </div>
-          <div class="list-meta-sm">${snippet ? highlightText(snippet, state.searchQuery) : escapeHtml((f.tags || []).map((t) => `#${t}`).join(' ') || f.note || f.mime || '')}</div>
+          <div class="list-meta-sm">${snippet ? highlightText(snippet, parseSearchQuery(state.searchQuery).text) : escapeHtml((f.tags || []).map((x) => `#${x}`).join(' ') || f.note || f.mime || '')}</div>
         </div>
       </div>
       <div class="list-cell list-col-hide-sm">${escapeHtml(folderName)}</div>
       <div class="list-cell list-col-hide-sm">${formatBytes(f.size)}</div>
       <div class="list-cell list-col-hide-sm">${formatRelativeDate(f.updatedAt)}</div>
       <div class="list-actions">
-        <button class="mini-icon-btn ${f.starred ? 'active-star' : ''}" data-act="star" data-fid="${f.id}" aria-label="Star" style="${f.starred ? 'color:var(--star)' : ''}">${icon('star', 15)}</button>
-        <button class="mini-icon-btn" data-act="menu" data-fid="${f.id}" aria-label="Options">${icon('more', 16)}</button>
+        <button class="mini-icon-btn ${f.starred ? 'active-star' : ''}" data-act="star" data-fid="${f.id}" aria-label="${t('Star')}" style="${f.starred ? 'color:var(--star)' : ''}">${icon('star', 15)}</button>
+        <button class="mini-icon-btn" data-act="menu" data-fid="${f.id}" aria-label="${t('More options')}">${icon('more', 16)}</button>
       </div>
     </div>
   `;
@@ -854,9 +1011,9 @@ function renderEmptyState() {
     return `
       <div class="empty-state">
         <div class="empty-ico">${icon('search', 28)}</div>
-        <h3>No matching files</h3>
-        <p>Try a different keyword or clear your active filters.</p>
-        <div class="empty-actions"><button class="btn primary" id="empty-clear-btn">Clear filters</button></div>
+        <h3>${t('No matching files')}</h3>
+        <p>${t('Try a different keyword or clear your active filters.')}</p>
+        <div class="empty-actions"><button class="btn primary" id="empty-clear-btn">${t('Clear filters')}</button></div>
       </div>
     `;
   }
@@ -864,8 +1021,8 @@ function renderEmptyState() {
     return `
       <div class="empty-state">
         <div class="empty-ico">${icon('trash', 28)}</div>
-        <h3>Trash is empty</h3>
-        <p>Deleted files appear here first so you can restore them anytime.</p>
+        <h3>${t('Trash is empty')}</h3>
+        <p>${t('Deleted files appear here first so you can restore them anytime.')}</p>
       </div>
     `;
   }
@@ -873,51 +1030,125 @@ function renderEmptyState() {
     return `
       <div class="empty-state">
         <div class="empty-ico">${icon('star', 28)}</div>
-        <h3>No starred files yet</h3>
-        <p>Tap the star on any file to keep quick access to your favorites.</p>
+        <h3>${t('No starred files yet')}</h3>
+        <p>${t('Tap the star on any file to keep quick access to your favorites.')}</p>
       </div>
     `;
   }
   return `
     <div class="empty-state">
       <div class="empty-ico">${icon('folderOpen', 28)}</div>
-      <h3>This space is empty</h3>
-      <p>Drop files anywhere here, upload from your phone or computer, or create a folder to get organized.</p>
+      <h3>${t('This space is empty')}</h3>
+      <p>${t('Drop files anywhere here, upload from your phone or computer, or create a folder to get organized.')}</p>
       <div class="empty-actions">
-        <button class="btn primary" id="empty-upload-btn">${icon('upload', 16)} Upload files</button>
-        ${!state.localMount ? `<button class="btn" id="empty-folder-btn">${icon('folderPlus', 16)} New folder</button>` : ''}
+        <button class="btn primary" id="empty-upload-btn">${icon('upload', 16)} ${t('Upload files')}</button>
+        ${!state.localMount ? `<button class="btn" id="empty-folder-btn">${icon('folderPlus', 16)} ${t('New folder')}</button>` : ''}
       </div>
     </div>
   `;
 }
 
-async function hydrateThumbnails(files) {
-  const slots = Array.from(els.contentArea.querySelectorAll('[data-thumb-slot]'));
-  for (const slot of slots) {
-    const fid = slot.dataset.thumbSlot;
-    if (thumbCache.has(fid)) continue;
-    const file = files.find((x) => x.id === fid);
-    if (!file) continue;
-    try {
-      const blob = await resolveBlob(file);
-      if (!blob) continue;
-      const url = URL.createObjectURL(blob);
-      thumbCache.set(fid, url);
-      if (slot.isConnected) {
+// Thumbnail pipeline: tiny cached thumbnails, viewport-lazy, concurrency 2
+async function readCachedThumb(file) {
+  const stamp = thumbStamp(file);
+  try {
+    const rec = await getMeta(`thumb:${file.id}`);
+    if (rec && rec.stamp === stamp && rec.blob) {
+      const url = URL.createObjectURL(rec.blob);
+      setCachedThumbUrl(file.id, url);
+      return url;
+    }
+  } catch {}
+  return null;
+}
+
+async function buildThumb(file) {
+  const existing = getCachedThumbUrl(file.id);
+  if (existing) return existing;
+  const cached = await readCachedThumb(file);
+  if (cached) return cached;
+  const blob = await resolveBlob(file);
+  if (!blob) return null;
+  const small = isThumbable(file.mime, file.name)
+    ? await makeThumbnail(blob, file.mime, file.name, 320)
+    : null;
+  let displayUrl = null;
+  if (small) {
+    displayUrl = URL.createObjectURL(small);
+    setCachedThumbUrl(file.id, displayUrl);
+  } else {
+    displayUrl = getCachedThumbUrl(file.id);
+    if (!displayUrl) {
+      displayUrl = URL.createObjectURL(blob);
+      setCachedThumbUrl(file.id, displayUrl);
+    }
+  }
+  if (small) {
+    const stamp = thumbStamp(file);
+    try { await setMeta(`thumb:${file.id}`, { stamp, blob: small }); } catch {}
+  }
+  return displayUrl;
+}
+
+function hydrateThumbnails(files) {
+  if (!els.contentArea.querySelector('[data-thumb-slot]')) return;
+  const byId = new Map(files.map((f) => [f.id, f]));
+  const job = ++thumbJob;
+  if (thumbObserver) thumbObserver.disconnect();
+
+  const concurrency = 2;
+  const queue = [];
+  let active = 0;
+  const pump = () => {
+    while (job === thumbJob && active < concurrency && queue.length) {
+      const slot = queue.shift();
+      const fid = slot.dataset.thumbSlot;
+      const file = byId.get(fid);
+      if (!file || !slot.isConnected) continue;
+      active++;
+      buildThumb(file).then((url) => {
+        if (job !== thumbJob || !url || !slot.isConnected) return;
         const img = document.createElement('img');
         img.src = url;
         img.alt = '';
+        img.decoding = 'async';
         img.loading = 'lazy';
         slot.replaceWith(img);
+      }).catch(() => {}).finally(() => { active--; pump(); });
+    }
+  };
+
+  if (typeof IntersectionObserver === 'function') {
+    thumbObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        thumbObserver?.unobserve(entry.target);
+        queue.push(entry.target);
       }
-    } catch {}
+      pump();
+    }, { rootMargin: '240px' });
+    els.contentArea.querySelectorAll('[data-thumb-slot]').forEach((slot) => {
+      const fid = slot.dataset.thumbSlot;
+      const file = byId.get(fid);
+      const warm = file ? getCachedThumbUrl(fid) : null;
+      if (warm) {
+        const img = document.createElement('img');
+        img.src = warm; img.alt = ''; img.decoding = 'async';
+        slot.replaceWith(img);
+        return;
+      }
+      thumbObserver.observe(slot);
+    });
+  } else {
+    els.contentArea.querySelectorAll('[data-thumb-slot]').forEach((slot) => queue.push(slot));
+    pump();
   }
 }
 
 function renderBulkBar() {
   // Drop selections that are no longer visible (after switching view, searching or filtering)
   if (state.selectedIds.size) {
-    const visibleIds = new Set(getVisibleItems().files.map((f) => f.id));
+    const visibleIds = new Set(state.visibleFiles.map((f) => f.id));
     for (const id of Array.from(state.selectedIds)) {
       if (!visibleIds.has(id)) state.selectedIds.delete(id);
     }
@@ -931,15 +1162,19 @@ function renderBulkBar() {
   els.bulkCountNum.textContent = count;
   const inTrash = state.view === 'trash';
   els.bulkBtns.innerHTML = inTrash ? `
-    <button class="bulk-btn" data-bulk="restore">${icon('restore', 14)} Restore</button>
-    <button class="bulk-btn danger" data-bulk="purge">${icon('trash', 14)} Delete forever</button>
+    <button class="bulk-btn" data-bulk="restore">${icon('restore', 14)} ${t('Restore')}</button>
+    <button class="bulk-btn danger" data-bulk="purge">${icon('trash', 14)} ${t('Delete forever')}</button>
     <button class="bulk-btn" data-bulk="cancel">${icon('x', 14)}</button>
   ` : `
-    ${!state.localMount ? `<button class="bulk-btn" data-bulk="move">${icon('folderInput', 14)} Move</button>` : ''}
-    ${!state.localMount ? `<button class="bulk-btn" data-bulk="rename">${icon('edit', 14)} Rename <span class="pro-pill">PRO</span></button>` : ''}
-    ${!state.localMount ? `<button class="bulk-btn" data-bulk="star">${icon('star', 14)} Star</button>` : ''}
+    ${!state.localMount ? `<button class="bulk-btn" data-bulk="move">${icon('folderInput', 14)} ${t('Move')}</button>` : ''}
+    ${!state.localMount ? `<button class="bulk-btn" data-bulk="rename">${icon('edit', 14)} ${t('Rename')} <span class="pro-pill">PRO</span></button>` : ''}
+    ${!state.localMount ? `<button class="bulk-btn" data-bulk="tag">${icon('tag', 14)} ${t('Tags')}</button>` : ''}
+    ${!state.localMount ? `<button class="bulk-btn" data-bulk="color">${icon('palette', 14)} ${t('Label')}</button>` : ''}
+    ${!state.localMount ? `<button class="bulk-btn" data-bulk="star">${icon('star', 14)} ${t('Star')}</button>` : ''}
+    <button class="bulk-btn" data-bulk="duplicate">${icon('copy', 14)} ${t('Copy')}</button>
+    <button class="bulk-btn" data-bulk="share">${icon('share', 14)} ${t('Share')}</button>
     <button class="bulk-btn" data-bulk="zip">${icon('download', 14)} ZIP</button>
-    ${!state.localMount ? `<button class="bulk-btn danger" data-bulk="trash">${icon('trash', 14)} Trash</button>` : ''}
+    ${!state.localMount ? `<button class="bulk-btn danger" data-bulk="trash">${icon('trash', 14)} ${t('Trash')}</button>` : ''}
     <button class="bulk-btn" data-bulk="cancel">${icon('x', 14)}</button>
   `;
   els.bulkBtns.querySelectorAll('[data-bulk]').forEach((b) => {
@@ -949,10 +1184,10 @@ function renderBulkBar() {
 
 function renderBottomNav() {
   els.bottomNav.innerHTML = `
-    <button class="bnav-btn ${state.view === 'all' ? 'active' : ''}" data-bnav="all">${icon('layers', 20)}<span>Files</span></button>
-    <button class="bnav-btn" data-bnav="search">${icon('search', 20)}<span>Search</span></button>
-    <button class="bnav-btn ${state.view === 'starred' ? 'active' : ''}" data-bnav="starred">${icon('star', 20)}<span>Starred</span></button>
-    <button class="bnav-btn" data-bnav="menu">${icon('folder', 20)}<span>Folders</span></button>
+    <button class="bnav-btn ${state.view === 'all' ? 'active' : ''}" data-bnav="all">${icon('layers', 20)}<span>${t('Files')}</span></button>
+    <button class="bnav-btn" data-bnav="search">${icon('search', 20)}<span>${t('Search')}</span></button>
+    <button class="bnav-btn ${state.view === 'starred' ? 'active' : ''}" data-bnav="starred">${icon('star', 20)}<span>${t('Starred')}</span></button>
+    <button class="bnav-btn" data-bnav="menu">${icon('folder', 20)}<span>${t('Folders')}</span></button>
   `;
   els.bottomNav.querySelectorAll('[data-bnav]').forEach((btn) => {
     btn.onclick = () => {
@@ -966,14 +1201,19 @@ function renderBottomNav() {
 }
 
 async function updateStorageInfo() {
-  const totalBytes = state.files.reduce((sum, f) => sum + (f.size || 0), 0);
-  const est = await getStorageEstimate();
-  if (est && est.quota) {
-    const pct = Math.min(100, Math.max(2, (totalBytes / est.quota) * 100));
-    els.storageVal.textContent = `${formatBytes(totalBytes)} used`;
+  const totalBytes = activeFiles().reduce((sum, f) => sum + (f.size || 0), 0);
+  const now = Date.now();
+  if (!state.storageQuota || now - state.storageQuota.ts > 60000) {
+    const est = await getStorageEstimate();
+    state.storageQuota = { quota: est?.quota || 0, ts: now };
+  }
+  const quota = state.storageQuota.quota;
+  if (quota) {
+    const pct = Math.min(100, Math.max(2, (totalBytes / quota) * 100));
+    els.storageVal.textContent = t('{size} used of {quota}', { size: formatBytes(totalBytes), quota: formatBytes(quota) });
     els.storageFill.style.width = `${pct}%`;
   } else {
-    els.storageVal.textContent = `${formatBytes(totalBytes)}`;
+    els.storageVal.textContent = formatBytes(totalBytes);
     els.storageFill.style.width = `${Math.min(100, Math.max(3, totalBytes / (50 * 1024 * 1024) * 100))}%`;
   }
 }
@@ -1140,10 +1380,40 @@ async function moveFileOrder(file, direction) {
 }
 
 // Selection & Bulk Actions
+function syncSelectionUI() {
+  els.contentArea.querySelectorAll('[data-file-id]').forEach((el) => {
+    el.classList.toggle('selected', state.selectedIds.has(el.dataset.fileId));
+  });
+  els.canvas.classList.toggle('select-mode', state.selectMode || state.selectedIds.size > 0);
+  els.btnSelectMode.classList.toggle('is-active', state.selectMode);
+  renderBulkBar();
+}
+
 function toggleSelect(id) {
   if (state.selectedIds.has(id)) state.selectedIds.delete(id);
   else state.selectedIds.add(id);
-  render();
+  state.lastSelectedId = id;
+  syncSelectionUI();
+}
+
+function selectRange(fromId, toId) {
+  const ids = state.visibleFiles.map((f) => f.id);
+  const a = ids.indexOf(fromId);
+  const b = ids.indexOf(toId);
+  if (a === -1 || b === -1) { toggleSelect(toId); return; }
+  const [start, end] = a < b ? [a, b] : [b, a];
+  for (let i = start; i <= end; i++) state.selectedIds.add(ids[i]);
+  state.lastSelectedId = toId;
+  syncSelectionUI();
+}
+
+function selectAllVisible() {
+  const files = state.visibleFiles;
+  if (!files.length) return;
+  const allSelected = files.every((f) => state.selectedIds.has(f.id));
+  if (allSelected) files.forEach((f) => state.selectedIds.delete(f.id));
+  else files.forEach((f) => state.selectedIds.add(f.id));
+  syncSelectionUI();
 }
 
 async function handleBulkAction(action) {
@@ -1163,11 +1433,19 @@ async function handleBulkAction(action) {
     await saveFilesBatch(selected);
     state.selectedIds.clear();
     render();
-    toast(!allStarred ? `Starred ${selected.length} files` : `Unstarred ${selected.length} files`);
+    toast(!allStarred ? t('Starred {n} files', { n: selected.length }) : t('Unstarred {n} files', { n: selected.length }));
   } else if (action === 'move') {
     openMoveModal(selected);
   } else if (action === 'rename') {
     requirePro('Batch rename', () => openBatchRenameModal(selected));
+  } else if (action === 'tag') {
+    openBulkTagsModal(selected);
+  } else if (action === 'color') {
+    openBulkColorModal(selected);
+  } else if (action === 'duplicate') {
+    await duplicateFiles(selected);
+  } else if (action === 'share') {
+    await shareFiles(selected);
   } else if (action === 'zip') {
     await exportZipAction(selected);
   } else if (action === 'trash') {
@@ -1176,7 +1454,7 @@ async function handleBulkAction(action) {
     await saveFilesBatch(selected);
     state.selectedIds.clear();
     render();
-    toast(`Moved ${selected.length} ${selected.length === 1 ? 'file' : 'files'} to Trash`, async () => {
+    toast(t('Moved {n} {unit} to Trash', { n: selected.length, unit: selected.length === 1 ? t('file') : t('files') }), async () => {
       prev.forEach((p) => {
         const item = state.files.find((x) => x.id === p.id);
         if (item) { item.trashed = false; item.trashedAt = null; }
@@ -1189,7 +1467,7 @@ async function handleBulkAction(action) {
     await saveFilesBatch(selected);
     state.selectedIds.clear();
     render();
-    toast(`Restored ${selected.length} files`);
+    toast(t('Restored {n} files', { n: selected.length }));
   } else if (action === 'purge') {
     openConfirmModal(
       'Delete permanently?',
@@ -1208,6 +1486,147 @@ async function handleBulkAction(action) {
       }
     );
   }
+}
+
+function parseTagInput(raw) {
+  return String(raw || '').split(',').map((x) => x.trim().toLowerCase().replace(/^#/, '')).filter(Boolean);
+}
+
+// Add or remove tags across many files at once
+function openBulkTagsModal(selected) {
+  if (state.localMount) { toast(t('Switch to your Folio workspace to edit tags.')); return; }
+  openModal({
+    title: t('Edit tags for {n} files', { n: selected.length }),
+    body: `
+      <div class="field">
+        <label for="m-bt-add">${t('Add tags (comma separated)')}</label>
+        <input class="input" id="m-bt-add" placeholder="${t('work, invoice, 2026')}" />
+      </div>
+      <div class="field">
+        <label for="m-bt-remove">${t('Remove tags')}</label>
+        <input class="input" id="m-bt-remove" placeholder="${t('optional')}" />
+      </div>
+      <p class="muted" style="margin:0;font-size:12.5px;">${t('Tags apply to every selected file.')}</p>
+    `,
+    foot: `<button class="btn" data-m-close>${t('Cancel')}</button><button class="btn primary" id="m-bt-save">${t('Save')}</button>`,
+    onReady: (root) => {
+      root.querySelector('#m-bt-save').onclick = async () => {
+        const add = parseTagInput(root.querySelector('#m-bt-add').value);
+        const remove = new Set(parseTagInput(root.querySelector('#m-bt-remove').value));
+        const now = Date.now();
+        selected.forEach((f) => {
+          const set = new Set((f.tags || []).filter((x) => !remove.has(x)));
+          add.forEach((x) => set.add(x));
+          f.tags = Array.from(set);
+          f.updatedAt = now;
+        });
+        await saveFilesBatch(selected);
+        state.selectedIds.clear();
+        closeModal();
+        render();
+        toast(t('Updated tags on {n} files', { n: selected.length }));
+      };
+    }
+  });
+}
+
+function openBulkColorModal(selected) {
+  if (state.localMount) { toast(t('Switch to your Folio workspace to change labels.')); return; }
+  let color = null;
+  openModal({
+    title: t('Color label'),
+    body: `
+      <div class="field">
+        <label>${t('Color label')}</label>
+        <div class="swatch-row">
+          <button type="button" class="swatch-btn none-swatch active" data-bc="">${icon('x', 13)}</button>
+          ${COLOR_LABELS.map((c) => `<button type="button" class="swatch-btn" data-bc="${c.id}" style="background:${c.hex}" title="${escapeHtml(t(c.name))}"></button>`).join('')}
+        </div>
+      </div>
+    `,
+    foot: `<button class="btn" data-m-close>${t('Cancel')}</button><button class="btn primary" id="m-bc-save">${t('Apply')}</button>`,
+    onReady: (root) => {
+      root.querySelectorAll('[data-bc]').forEach((b) => {
+        b.onclick = () => {
+          color = b.dataset.bc || null;
+          root.querySelectorAll('[data-bc]').forEach((x) => {
+            x.classList.toggle('active', x === b);
+            x.innerHTML = x.dataset.bc === '' ? icon('x', 13) : (x === b ? icon('check', 13) : '');
+          });
+        };
+      });
+      root.querySelector('#m-bc-save').onclick = async () => {
+        const now = Date.now();
+        selected.forEach((f) => { f.color = color; f.updatedAt = now; });
+        await saveFilesBatch(selected);
+        state.selectedIds.clear();
+        closeModal();
+        render();
+        toast(t('Updated label on {n} files', { n: selected.length }));
+      };
+    }
+  });
+}
+
+async function duplicateFiles(selected) {
+  if (state.localMount || selected.some((f) => f.isLocal)) { toast(t('Copying is available for workspace files.')); return; }
+  const created = [];
+  let order = state.files.reduce((m, f) => Math.max(m, f.order ?? 0), -1);
+  for (const f of selected) {
+    const blob = await resolveBlob(f);
+    if (!blob) continue;
+    const { base, ext } = splitFileName(f.name);
+    let name = `${base} (copy)${ext}`;
+    let n = 2;
+    while (state.files.some((x) => !x.trashed && x.folderId === f.folderId && x.name === name)) {
+      name = `${base} (copy ${n++})${ext}`;
+    }
+    const meta = {
+      ...f,
+      id: uid('file'),
+      name,
+      tags: [...(f.tags || [])],
+      order: ++order,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      trashed: false,
+      trashedAt: null
+    };
+    await saveFile(meta, blob);
+    state.files.push(meta);
+    created.push(meta);
+  }
+  state.selectedIds.clear();
+  render();
+  toast(created.length === 1 ? t('Copied "{name}"', { name: created[0].name }) : t('Duplicated {n} files', { n: created.length }));
+}
+
+// Native share when available; otherwise download or copy the text
+async function shareFiles(selected) {
+  const items = [];
+  for (const f of selected.slice(0, 12)) {
+    const blob = await resolveBlob(f);
+    if (!blob) continue;
+    const type = blob.type || f.mime || 'application/octet-stream';
+    const file = new File([blob], f.name, { type });
+    if (navigator.canShare && !navigator.canShare({ files: [file] })) continue;
+    items.push(file);
+  }
+  if (navigator.share && items.length) {
+    try {
+      await navigator.share({ title: 'Folio', files: items });
+      toast(t('Shared {n} files', { n: items.length }));
+      return;
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+    }
+  }
+  if (items.length === 1) {
+    downloadBlob(items[0], items[0].name);
+    toast(t('Sharing is not supported here — downloaded the file instead'));
+    return;
+  }
+  await exportZipAction(selected);
 }
 
 async function toggleStar(file) {
@@ -1242,21 +1661,30 @@ async function trashFile(file) {
   });
 }
 
-function openPreview(list, index) {
+async function openPreview(list, index) {
   if (!previewCtrl) {
-    previewCtrl = new PreviewController($('#pv-overlay'), {
+    let Ctrl;
+    try {
+      Ctrl = await ensurePreviewController();
+    } catch (err) {
+      toast(t('Could not load the preview engine.'));
+      return;
+    }
+    if (previewCtrl) { previewCtrl.open(list, index); return; }
+    previewCtrl = new Ctrl($('#pv-overlay'), {
       getBlob: (file) => resolveBlob(file),
       getFolderPath: (fid) => getFolderPath(fid),
       onToggleStar: (file) => toggleStar(file),
       onRename: (file) => openRenameModal(file),
       onEditTags: (file) => openTagsModal(file),
       onDelete: (file) => trashFile(file),
+      onShare: (file) => shareFiles([file]),
       onNavigate: (file) => { state.focusedId = file.id; },
+      toast: (msg) => toast(msg),
       onSizeResolved: (file, size) => {
         file.size = size;
         if (!file.isLocal) saveFile(file).catch(() => {});
       },
-      toast: (msg) => toast(msg),
       onSaveText: async (file, newText) => {
         if (file.isLocal) {
           await writeLocalFileText(file, newText);
@@ -1354,14 +1782,14 @@ async function importBackupFile(file) {
       state.files.push(entry.meta);
       importedFiles++;
     }
-    // Old backups may still contain legacy sample entries; clean them out safely.
-    await purgeLegacySamples();
-    state.folders = await getAllFolders();
-    state.files = await getAllFiles();
+    // Reload once from IndexedDB so legacy sample entries in old backups are cleaned too.
+    const workspace = await loadWorkspace();
+    state.folders = workspace.folders;
+    state.files = workspace.files;
     render();
-    toast(`Imported ${importedFolders} folders and ${importedFiles} files`);
+    toast(t('Imported {folders} folders and {files} files', { folders: importedFolders, files: importedFiles }));
   } catch (err) {
-    toast(err?.message || 'Failed to import backup');
+    toast(err?.message || t('Failed to import backup'));
   }
 }
 
@@ -1494,7 +1922,7 @@ function openConfirmModal(title, message, okLabel, isDanger, onConfirm) {
     title,
     body: `<p style="margin:0;color:var(--text-2);line-height:1.55;">${escapeHtml(message)}</p>`,
     foot: `
-      <button class="btn" data-m-close>Cancel</button>
+      <button class="btn" data-m-close>${t('Cancel')}</button>
       <button class="btn ${isDanger ? 'danger' : 'primary'}" id="m-confirm-btn">${escapeHtml(okLabel)}</button>
     `,
     onReady: () => {
@@ -1527,9 +1955,9 @@ function updateProUI() {
   const title = $('#pro-cta-title');
   const sub = $('#pro-cta-sub');
   const badge = $('#pro-cta-badge');
-  if (title) title.textContent = active ? 'Folio Pro' : 'Upgrade to Pro';
-  if (sub) sub.textContent = active ? 'All premium features unlocked' : 'Batch rename, insights & themes';
-  if (badge) badge.textContent = active ? 'ACTIVE' : 'PRO';
+  if (title) title.textContent = active ? 'Folio Pro' : t('Upgrade to Pro');
+  if (sub) sub.textContent = active ? t('All premium features unlocked') : t('Batch rename, insights & themes');
+  if (badge) badge.textContent = active ? t('ACTIVE') : 'PRO';
 }
 
 function requirePro(featureLabel, onAllowed) {
@@ -1916,19 +2344,21 @@ function openFileMenu(file) {
     title: file.name,
     body: `
       <div class="action-sheet-list">
-        <button class="action-sheet-item" data-fa="preview">${icon('eye', 18)} <span>Quick preview</span></button>
+        <button class="action-sheet-item" data-fa="preview">${icon('eye', 18)} <span>${t('Quick preview')}</span></button>
         ${!inTrash && !state.localMount ? `
-          <button class="action-sheet-item" data-fa="star">${icon('star', 18)} <span>${file.starred ? 'Remove star' : 'Star file'}</span></button>
-          <button class="action-sheet-item" data-fa="rename">${icon('edit', 18)} <span>Rename</span></button>
-          <button class="action-sheet-item" data-fa="move">${icon('folderInput', 18)} <span>Move to folder</span></button>
-          <button class="action-sheet-item" data-fa="tags">${icon('tag', 18)} <span>Tags, label &amp; note</span></button>
-          <button class="action-sheet-item" data-fa="up">${icon('arrowUp', 18)} <span>Arrange earlier</span></button>
-          <button class="action-sheet-item" data-fa="down">${icon('arrowDown', 18)} <span>Arrange later</span></button>
-          <button class="action-sheet-item" data-fa="select">${icon('checkSquare', 18)} <span>Select multiple</span></button>
+          <button class="action-sheet-item" data-fa="star">${icon('star', 18)} <span>${file.starred ? t('Remove star') : t('Star file')}</span></button>
+          <button class="action-sheet-item" data-fa="rename">${icon('edit', 18)} <span>${t('Rename')}</span></button>
+          <button class="action-sheet-item" data-fa="duplicate">${icon('copy', 18)} <span>${t('Duplicate')}</span></button>
+          <button class="action-sheet-item" data-fa="move">${icon('folderInput', 18)} <span>${t('Move to folder')}</span></button>
+          <button class="action-sheet-item" data-fa="tags">${icon('tag', 18)} <span>${t('Tags, label & note')}</span></button>
+          <button class="action-sheet-item" data-fa="up">${icon('arrowUp', 18)} <span>${t('Arrange earlier')}</span></button>
+          <button class="action-sheet-item" data-fa="down">${icon('arrowDown', 18)} <span>${t('Arrange later')}</span></button>
+          <button class="action-sheet-item" data-fa="select">${icon('checkSquare', 18)} <span>${t('Select multiple')}</span></button>
         ` : ''}
-        <button class="action-sheet-item" data-fa="download">${icon('download', 18)} <span>Download</span></button>
-        ${inTrash ? `<button class="action-sheet-item" data-fa="restore">${icon('restore', 18)} <span>Restore from Trash</span></button>` : ''}
-        ${!state.localMount ? `<button class="action-sheet-item danger" data-fa="delete">${icon('trash', 18)} <span>${inTrash ? 'Delete permanently' : 'Move to Trash'}</span></button>` : ''}
+        <button class="action-sheet-item" data-fa="share">${icon('share', 18)} <span>${t('Share')}</span></button>
+        <button class="action-sheet-item" data-fa="download">${icon('download', 18)} <span>${t('Download')}</span></button>
+        ${inTrash ? `<button class="action-sheet-item" data-fa="restore">${icon('restore', 18)} <span>${t('Restore from Trash')}</span></button>` : ''}
+        ${!state.localMount ? `<button class="action-sheet-item danger" data-fa="delete">${icon('trash', 18)} <span>${inTrash ? t('Delete permanently') : t('Move to Trash')}</span></button>` : ''}
       </div>
     `,
     onReady: (root) => {
@@ -1941,6 +2371,8 @@ function openFileMenu(file) {
             openPreview(files, Math.max(0, files.findIndex((x) => x.id === file.id)));
           } else if (a === 'star') toggleStar(file);
           else if (a === 'rename') openRenameModal(file);
+          else if (a === 'duplicate') duplicateFiles([file]);
+          else if (a === 'share') shareFiles([file]);
           else if (a === 'move') openMoveModal([file]);
           else if (a === 'tags') openTagsModal(file);
           else if (a === 'up') moveFileOrder(file, -1);
@@ -1951,7 +2383,7 @@ function openFileMenu(file) {
             if (b) downloadBlob(b, file.name);
           } else if (a === 'restore') {
             file.trashed = false; file.trashedAt = null;
-            await saveFile(file); render(); toast(`Restored "${file.name}"`);
+            await saveFile(file); render(); toast(t('Restored "{name}"', { name: file.name }));
           } else if (a === 'delete') trashFile(file);
         };
       });
@@ -2172,6 +2604,92 @@ function openTagsModal(file) {
   });
 }
 
+function openShortcutsModal() {
+  const rows = [
+    ['Ctrl / ⌘ + K', t('Open command palette')],
+    ['/', t('Focus search')],
+    ['Ctrl / ⌘ + A', t('Select all visible files')],
+    ['Shift + Click', t('Select a range')],
+    ['Enter / Space', t('Preview selected file')],
+    ['← / →', t('Previous / next file in preview')],
+    ['F2', t('Rename selected file')],
+    ['Ctrl / ⌘ + F', t('Find inside preview')],
+    ['Delete', t('Move selected files to Trash')],
+    ['Ctrl / ⌘ + Z', t('Undo last action')],
+    ['Esc', t('Close preview or dialog')],
+    ['?', t('Show this help')]
+  ];
+  openModal({
+    title: t('Keyboard shortcuts'),
+    body: `<div class="shortcut-list">${rows.map(([k, label]) => `
+      <div class="shortcut-row"><kbd>${escapeHtml(k)}</kbd><span>${escapeHtml(label)}</span></div>
+    `).join('')}</div>`,
+    foot: `<button class="btn primary" data-m-close>${t('Got it')}</button>`
+  });
+}
+
+// Duplicate finder: size pre-pass, then SHA-256 only for same-size candidates
+async function findDuplicatesAction() {
+  if (state.localMount) { toast(t('Duplicate finder works on workspace files only.')); return; }
+  const live = state.files.filter((f) => !f.trashed && f.size > 0);
+  const candidates = groupBySize(live);
+  if (!candidates.length) { toast(t('No duplicates found — everything is unique.')); return; }
+  toast(t('Scanning {n} candidate files…', { n: candidates.reduce((s, g) => s + g.length, 0) }));
+  const hashes = new Map();
+  for (const group of candidates) {
+    for (const file of group) {
+      try {
+        const blob = await getFileBlob(file.id);
+        if (blob) hashes.set(file.id, await sha256Hex(blob));
+      } catch {}
+    }
+  }
+  const groups = groupDuplicates(live, hashes);
+  if (!groups.length) { toast(t('No duplicates found — everything is unique.')); return; }
+  const wasted = groups.reduce((sum, g) => sum + (g[0].size || 0) * (g.length - 1), 0);
+  const body = `
+    <p class="muted" style="margin:0 0 12px;font-size:13px;">${t('{count} duplicate groups · {size} could be freed', { count: groups.length, size: formatBytes(wasted) })}</p>
+    <div class="dup-list">
+      ${groups.map((g, gi) => `
+        <div class="dup-group">
+          <div class="dup-group-head"><strong>${t('Group {n}', { n: gi + 1 })}</strong><small>${g.length} × ${formatBytes(g[0].size || 0)}</small></div>
+          ${g.map((f, fi) => `
+            <div class="dup-row ${fi === 0 ? 'dup-keep' : ''}">
+              ${fileCategoryIcon(getCategory(f.mime, f.name), 15)}
+              <span class="dup-name">${escapeHtml(f.name)}</span>
+              <small>${fi === 0 ? t('Keep') : t('Duplicate')}</small>
+            </div>`).join('')}
+        </div>`).join('')}
+    </div>
+  `;
+  openModal({
+    title: t('Duplicate files'),
+    body,
+    foot: `
+      <button class="btn" data-m-close>${t('Close')}</button>
+      <button class="btn danger" id="m-dup-trash">${t('Move duplicates to Trash')}</button>
+    `,
+    onReady: (root) => {
+      root.querySelector('#m-dup-trash').onclick = async () => {
+        const extras = groups.flatMap((g) => g.slice(1));
+        const prev = extras.map((f) => ({ id: f.id, trashed: f.trashed, trashedAt: f.trashedAt }));
+        extras.forEach((f) => { f.trashed = true; f.trashedAt = Date.now(); });
+        await saveFilesBatch(extras);
+        closeModal();
+        render();
+        toast(t('Moved {n} duplicates to Trash', { n: extras.length }), async () => {
+          prev.forEach((p) => {
+            const item = state.files.find((x) => x.id === p.id);
+            if (item) { item.trashed = p.trashed; item.trashedAt = p.trashedAt; }
+          });
+          await saveFilesBatch(state.files.filter((x) => prev.some((p) => p.id === x.id)));
+          render();
+        });
+      };
+    }
+  });
+}
+
 // Install as App (PWA) Modal
 function openInstallModal() {
   if (state.deferredInstallPrompt) {
@@ -2237,28 +2755,31 @@ function openCommandPalette() {
   const renderList = () => {
     const q = inp.value.trim().toLowerCase();
     const actions = [
-      { group: 'Actions', label: 'Upload files', ico: 'upload', run: () => els.inputFiles.click() },
-      { group: 'Actions', label: 'New folder', ico: 'folderPlus', run: () => openNewFolderModal() },
-      { group: 'Actions', label: 'New Markdown note', ico: 'filePlus', run: () => openNewNoteModal() },
-      { group: 'Actions', label: 'Toggle light / dark theme', ico: state.theme === 'dark' ? 'sun' : 'moon', run: () => applyTheme(state.theme === 'dark' ? 'light' : 'dark') },
-      { group: 'Actions', label: `Switch to ${state.layout === 'grid' ? 'list' : 'grid'} view`, ico: state.layout === 'grid' ? 'list' : 'grid', run: () => setLayout(state.layout === 'grid' ? 'list' : 'grid') },
-      { group: 'Actions', label: 'Open local folder (desktop)', ico: 'hardDrive', run: () => mountLocalFolderAction() },
-      { group: 'Actions', label: 'Export all files as ZIP', ico: 'archive', run: () => exportZipAction(activeFiles().filter((f) => !f.trashed)) },
-      { group: 'Actions', label: 'Install Folio as an app', ico: 'smartphone', run: () => openInstallModal() },
-      { group: 'Pro', label: 'Batch rename selected files', ico: 'edit', meta: isPro() ? 'Pro' : 'Locked', run: () => {
+      { group: 'Actions', label: t('Upload files'), ico: 'upload', run: () => els.inputFiles.click() },
+      { group: 'Actions', label: t('New folder'), ico: 'folderPlus', run: () => openNewFolderModal() },
+      { group: 'Actions', label: t('New Markdown note'), ico: 'filePlus', run: () => openNewNoteModal() },
+      { group: 'Actions', label: t('Toggle light / dark theme'), ico: state.theme === 'dark' ? 'sun' : 'moon', run: () => applyTheme(state.theme === 'dark' ? 'light' : 'dark') },
+      { group: 'Actions', label: t('Switch to {mode} view', { mode: t(state.layout === 'grid' ? 'list' : 'grid') }), ico: state.layout === 'grid' ? 'list' : 'grid', run: () => setLayout(state.layout === 'grid' ? 'list' : 'grid') },
+      { group: 'Actions', label: t('Find duplicates'), ico: 'copy', run: () => findDuplicatesAction() },
+      { group: 'Actions', label: t('Open local folder (desktop)'), ico: 'hardDrive', run: () => mountLocalFolderAction() },
+      { group: 'Actions', label: t('Export all files as ZIP'), ico: 'archive', run: () => exportZipAction(activeFiles().filter((f) => !f.trashed)) },
+      { group: 'Actions', label: t('Install Folio as an app'), ico: 'smartphone', run: () => openInstallModal() },
+      { group: 'Actions', label: t('Keyboard shortcuts'), ico: 'keyboard', run: () => openShortcutsModal() },
+      { group: 'Actions', label: t('Switch language'), ico: 'command', run: () => toggleLanguage() },
+      { group: 'Pro', label: t('Batch rename selected files'), ico: 'edit', meta: isPro() ? 'Pro' : t('Locked'), run: () => {
         const sel = activeFiles().filter((f) => state.selectedIds.has(f.id) && !f.trashed);
-        if (!sel.length) { toast('Select files first, then run Batch rename.'); return; }
-        requirePro('Batch rename', () => openBatchRenameModal(sel));
+        if (!sel.length) { toast(t('Select files first, then run Batch rename.')); return; }
+        requirePro(t('Batch rename'), () => openBatchRenameModal(sel));
       } },
-      { group: 'Pro', label: 'Workspace insights', ico: 'layers', meta: isPro() ? 'Pro' : 'Locked', run: () => requirePro('Workspace insights', openInsightsModal) },
-      { group: 'Pro', label: isPro() ? 'Manage Folio Pro & themes' : 'Upgrade to Folio Pro', ico: 'sparkles', run: () => openProModal() }
+      { group: 'Pro', label: t('Workspace insights'), ico: 'layers', meta: isPro() ? 'Pro' : t('Locked'), run: () => requirePro(t('Workspace insights'), openInsightsModal) },
+      { group: 'Pro', label: isPro() ? t('Manage Folio Pro & themes') : t('Upgrade to Folio Pro'), ico: 'sparkles', run: () => openProModal() }
     ];
     const folderHits = activeFolders().map((f) => ({
-      group: 'Folders', label: f.name, meta: 'Folder', ico: 'folder',
+      group: t('Folders'), label: f.name, meta: t('Folder'), ico: 'folder',
       run: () => setView('folder', f.id)
     }));
     const fileHits = activeFiles().filter((f) => !f.trashed).map((f) => ({
-      group: 'Files', label: f.name, meta: formatBytes(f.size), ico: 'file',
+      group: t('Files'), label: f.name, meta: formatBytes(f.size), ico: 'file',
       run: () => {
         const live = activeFiles().filter((x) => !x.trashed);
         openPreview(live, live.findIndex((x) => x.id === f.id));
@@ -2320,7 +2841,13 @@ function bindEvents() {
   $('#btn-pro')?.addEventListener('click', () => openProModal());
   $('#btn-cmd-palette').onclick = openCommandPalette;
   els.btnThemeToggle.onclick = () => applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+  els.btnLangToggle.onclick = toggleLanguage;
   els.btnInstallApp.onclick = openInstallModal;
+
+  // Delegated file interactions (bound once, survives re-renders)
+  els.contentArea.addEventListener('click', handleContentClick);
+  els.contentArea.addEventListener('keydown', handleContentKeydown);
+  els.contentArea.addEventListener('contextmenu', handleContentContextMenu);
   $('#btn-unmount-local').onclick = () => { state.localMount = null; setView('all'); toast('Disconnected local folder'); };
   $('#btn-import-local').onclick = copyLocalMountToWorkspace;
 
@@ -2410,8 +2937,14 @@ function bindEvents() {
       }
       return;
     }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !isTyping && !previewCtrl?.isOpen && !els.modalRoot.classList.contains('open')) {
+      e.preventDefault();
+      selectAllVisible();
+      return;
+    }
     if (e.key === 'Escape') {
       if (els.cmdRoot.classList.contains('open')) return closeCommandPalette();
+      if (previewCtrl?.findOpen) { previewCtrl.closeFind(); return; }
       if (els.modalRoot.classList.contains('open')) return closeModal();
       if (previewCtrl?.isOpen) return previewCtrl.close();
       if (state.selectedIds.size) { state.selectedIds.clear(); state.selectMode = false; render(); }
@@ -2426,10 +2959,20 @@ function bindEvents() {
     }
     if (isTyping || els.modalRoot.classList.contains('open') || els.cmdRoot.classList.contains('open')) return;
 
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      return; // browser find stays available in the main app
+    }
     if (e.key === '/') {
       e.preventDefault();
       els.searchInput.focus();
+    } else if (e.key === '?') {
+      e.preventDefault();
+      openShortcutsModal();
     } else if (e.key === ' ') {
+      const { files } = getVisibleItems();
+      const idx = files.findIndex((f) => f.id === state.focusedId);
+      if (idx >= 0) { e.preventDefault(); openPreview(files, idx); }
+    } else if (e.key === 'Enter' && state.focusedId) {
       const { files } = getVisibleItems();
       const idx = files.findIndex((f) => f.id === state.focusedId);
       if (idx >= 0) { e.preventDefault(); openPreview(files, idx); }
@@ -2438,6 +2981,17 @@ function bindEvents() {
       if (f) openRenameModal(f);
     } else if (e.key === 'Delete' && state.selectedIds.size && !state.localMount) {
       handleBulkAction('trash');
+    } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && state.visibleFiles.length) {
+      const files = state.visibleFiles;
+      let idx = files.findIndex((f) => f.id === state.focusedId);
+      const delta = e.key === 'ArrowRight' ? 1 : -1;
+      idx = idx === -1 ? (delta > 0 ? 0 : files.length - 1) : Math.max(0, Math.min(files.length - 1, idx + delta));
+      const next = files[idx];
+      if (next) {
+        e.preventDefault();
+        state.focusedId = next.id;
+        els.contentArea.querySelector(`[data-file-id="${CSS.escape(next.id)}"]`)?.focus();
+      }
     }
   });
 
@@ -2456,6 +3010,8 @@ function bindEvents() {
 
 // App bootstrap
 async function init() {
+  applyDocumentLang();
+  localizeStatic();
   initStaticIcons();
 
   // Preferred theme
@@ -2474,12 +3030,15 @@ async function init() {
 
   bindEvents();
 
-  // Load persisted workspace (clean start, purge legacy sample records if any)
+  // PWA: update prompt, offline pill, SW registration
+  initPWA({ onUpdateReady: handleUpdateReady, onOfflineChange: updateNetworkUI });
+
+  // Load persisted workspace once (cleans legacy sample records in the same pass)
   applyAccent(getAccent());
   syncThemeColor();
-  await purgeLegacySamples();
-  state.folders = await getAllFolders();
-  state.files = await getAllFiles();
+  const workspace = await loadWorkspace();
+  state.folders = workspace.folders;
+  state.files = workspace.files;
 
   // Handle PWA shortcut query params (?action=search|upload, ?view=starred)
   try {
